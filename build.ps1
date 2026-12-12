@@ -13,6 +13,8 @@ try {
     if ($LASTEXITCODE) { throw 'Media Foundation build failed.' }
     cl.exe /nologo /O2 /MT /W4 /EHsc /LD /std:c++17 /Foobj/native/ native/shell.cpp user32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib /link /OUT:obj/native/LfcShell.dll /IMPLIB:obj/native/shell.lib
     if ($LASTEXITCODE) { throw 'Explorer integration build failed.' }
+    cl.exe /nologo /O2 /MT /W4 /EHsc /LD /std:c++17 /Foobj/native/ native/sound.cpp ole32.lib /link /OUT:obj/native/LfcSound.dll /IMPLIB:obj/native/sound.lib
+    if ($LASTEXITCODE) { throw 'WASAPI build failed.' }
     if ($NativeOnly) { return }
     dotnet publish LocalFurtherCtrl.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:NuGetAudit=false -p:DebugType=None -o $Output
     if ($LASTEXITCODE) { throw 'Publish failed.' }

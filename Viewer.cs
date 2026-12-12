@@ -5,7 +5,7 @@ using SkiaSharp;
 
 namespace LocalFurtherCtrl;
 
-internal sealed class Viewer : Form, IMessageFilter
+internal sealed partial class Viewer : Form, IMessageFilter
 {
     private readonly ViewerSession _session = new();
     private readonly CancellationTokenSource _stop;
@@ -73,13 +73,18 @@ internal sealed class Viewer : Form, IMessageFilter
         _screen.MouseUp += (_, e) => MouseEvent(Op.Up, e);
         _screen.MouseWheel += (_, e) => MouseEvent(Op.Wheel, e);
         _screen.EnableFileDrop(DragFiles, DropFiles);
+        _shortcuts = new RemoteShortcuts(_session);
+        _bubble = new QuickBubble(_quick);
+        SetupQuickMenu();
         _screen.MouseCaptureChanged += (_, _) =>
         {
             if (!_screen.Capture && MouseButtons != MouseButtons.None) ReleaseKeys();
         };
-        Deactivate += (_, _) => ReleaseKeys();
+        Activated += (_, _) => SyncRouting();
+        Deactivate += (_, _) => { _shortcuts.Dispose(); ReleaseKeys(); };
         _screen.Resize += (_, _) => { if (_relative.Enabled) ReleaseKeys(); };
-        _screen.LostFocus += (_, _) => ReleaseKeys();
+        _screen.GotFocus += (_, _) => SyncRouting();
+        _screen.LostFocus += (_, _) => { _shortcuts.Dispose(); ReleaseKeys(); };
         _timer.Tick += (_, _) => UpdateStats();
     }
 
@@ -91,6 +96,9 @@ internal sealed class Viewer : Form, IMessageFilter
         if (_game) Text += "   ·   F10 锁定 / 释放鼠标";
         await using var share = await SessionShare.Open(link, false, options, Notice, _stop.Token);
         _share = share;
+        await using var audio = link.Audio == null ? null : new RemoteSound(link.Audio, false, Notice, _stop.Token);
+        _audio = audio;
+        RefreshBubble();
         Application.AddMessageFilter(this);
         _period.Start();
         _timer.Start();
@@ -121,6 +129,9 @@ internal sealed class Viewer : Form, IMessageFilter
         }
         finally
         {
+            _routing = false;
+            _shortcuts.Dispose();
+            _audio = null;
             _share = null;
             _relative.Dispose();
             Application.RemoveMessageFilter(this);
@@ -138,6 +149,7 @@ internal sealed class Viewer : Form, IMessageFilter
 
     private void UpdateStats()
     {
+        RefreshBubble();
         var latest = Volatile.Read(ref _lastFrame);
         if (latest == null) return;
         double seconds = _period.Elapsed.TotalSeconds;
@@ -184,6 +196,7 @@ internal sealed class Viewer : Form, IMessageFilter
         _mode.Text = _interactive ? "只看 F12" : "控制 F12";
         _screen.Cursor = _interactive ? Cursors.Default : Cursors.No;
         _screen.Focus();
+        SyncRouting();
     }
 
     private void ToggleFullScreen()
@@ -208,6 +221,7 @@ internal sealed class Viewer : Form, IMessageFilter
             _bar.Show();
         }
         _screen.Focus();
+        SyncRouting();
     }
 
     private void ReleaseKeys()
@@ -218,6 +232,7 @@ internal sealed class Viewer : Form, IMessageFilter
         _relative.Dispose();
         _mouseMode.Text = "锁鼠 F10";
         _mouseMode.BackColor = Theme.Muted;
+        _bubble.Visible = true;
     }
 
     private void ToggleRelative()
@@ -235,6 +250,7 @@ internal sealed class Viewer : Form, IMessageFilter
         }
         _mouseMode.Text = "释放 F10";
         _mouseMode.BackColor = Theme.Stop;
+        _bubble.Visible = false;
     }
 
     protected override void WndProc(ref Message m)
@@ -246,7 +262,7 @@ internal sealed class Viewer : Form, IMessageFilter
 
     public bool PreFilterMessage(ref Message m)
     {
-        if (ActiveForm != this || m.Msg is not (0x100 or 0x101 or 0x104 or 0x105)) return false;
+        if (ActiveForm != this || _bubble.MenuOpen || m.Msg is not (0x100 or 0x101 or 0x104 or 0x105)) return false;
         bool down = m.Msg is 0x100 or 0x104;
         var key = (Keys)(int)m.WParam;
         if (key is Keys.F11 or Keys.F12 || (_game && key == Keys.F10))
@@ -326,6 +342,8 @@ internal sealed class Viewer : Form, IMessageFilter
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        _routing = false;
+        _shortcuts.Dispose();
         _relative.Dispose();
         _stop.Cancel();
         base.OnFormClosing(e);
@@ -333,7 +351,7 @@ internal sealed class Viewer : Form, IMessageFilter
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _relative.Dispose(); _timer.Dispose(); _detail.Dispose(); }
+        if (disposing) { _shortcuts.Dispose(); _quick.Dispose(); _relative.Dispose(); _timer.Dispose(); _detail.Dispose(); }
         base.Dispose(disposing);
     }
 }

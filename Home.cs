@@ -42,7 +42,7 @@ internal sealed class Home : Form
     private readonly Button _refresh, _share, _connect, _restart;
     private readonly TextBox _address, _password, _code;
     private readonly Label _status, _hostHint;
-    private readonly CheckBox _clipboard, _files;
+    private readonly CheckBox _clipboard, _files, _sound;
     private CancellationTokenSource? _running;
     private bool _closing;
     private readonly bool _admin = IsAdministrator();
@@ -112,10 +112,12 @@ internal sealed class Home : Form
         _connect = Theme.Action(client, "连接并控制", 24, 270, 336, 46, Theme.Accent);
         _connect.Click += async (_, _) => await Toggle(false);
 
-        _clipboard = Theme.Place(this, new CheckBox { Checked = true, Text = "双向同步新复制的文字和图片",
-            ForeColor = Theme.Ink }, 28, 494, 275, 32);
-        _files = Theme.Place(this, new CheckBox { Checked = true, Text = "允许双向拖放文件和文件夹",
-            ForeColor = Theme.Ink }, 312, 494, 260, 32);
+        _clipboard = Theme.Place(this, new CheckBox { Checked = true, Text = "双向同步文字和图片",
+            ForeColor = Theme.Ink }, 28, 494, 190, 32);
+        _files = Theme.Place(this, new CheckBox { Checked = true, Text = "双向文件拖放",
+            ForeColor = Theme.Ink }, 226, 494, 150, 32);
+        _sound = Theme.Place(this, new CheckBox { Checked = true, Text = "传递被控端系统声音",
+            ForeColor = Theme.Ink }, 382, 494, 190, 32);
         Theme.TextAt(this, "双方均勾选才生效，断开即停止。", 575, 494, 242, 32, 9, false, Theme.Muted);
         _status = Theme.TextAt(this, "", 27, 528, 788, 53, 10, false, Theme.Muted);
         SetBusy(null);
@@ -157,7 +159,7 @@ internal sealed class Home : Form
 
     private void SetBusy(bool? host)
     {
-        _clipboard.Enabled = _files.Enabled = host == null;
+        _clipboard.Enabled = _files.Enabled = _sound.Enabled = host == null;
         _net.Enabled = _refresh.Enabled = _address.Enabled = _password.Enabled = _preset.Enabled = host == null;
         bool offerRestart = !_admin && host == null;
         _restart.Visible = offerRestart;
@@ -220,10 +222,11 @@ internal sealed class Home : Form
                 var code = Link.GenerateCode();
                 _code.Text = $"{code[..4]} {code[4..8]} {code[8..]}";
                 _hostHint.Text = $"本机地址   {lan.Address}\r\n连接码仅供本次使用，可选中复制。";
-                using var link = await Link.Listen(lan, code, s => Status(s), cancel.Token);
+                using var link = await Link.Listen(lan, code, s => Status(s), cancel.Token, sound: _sound.Checked);
                 _code.Text = link.Peer.ToString();
-                _hostHint.Text = $"{link.Peer} 正在控制本机。\r\n点击下方按钮可随时断开。";
+                _hostHint.Text = $"{link.Peer} 正在控制本机。\r\n系统声音共享{(link.Audio != null ? "已开启" : "已关闭")}，可随时停止共享。";
                 await using var share = await SessionShare.Open(link, true, options, s => Status(s), cancel.Token);
+                await using var sound = link.Audio == null ? null : new RemoteSound(link.Audio, true, s => Status(s), cancel.Token);
                 var inputState = new Progress<bool>(blocked =>
                 {
                     if (_running != cancel) return;
@@ -237,7 +240,7 @@ internal sealed class Home : Form
                 if (!IPAddress.TryParse(_address.Text.Trim(), out var target) || target.AddressFamily != AddressFamily.InterNetwork)
                     throw new ArgumentException("请输入被控电脑的 IPv4 地址，例如 192.168.1.12。");
                 Status($"正在连接 {target} …");
-                using var link = await Link.Connect(lan, target, Link.CleanCode(_password.Text), cancel.Token);
+                using var link = await Link.Connect(lan, target, Link.CleanCode(_password.Text), cancel.Token, sound: _sound.Checked);
                 _password.Clear();
                 using var viewer = new Viewer(link.Peer.ToString(), cancel);
                 Hide();

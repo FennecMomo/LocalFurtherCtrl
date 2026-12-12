@@ -42,14 +42,17 @@ internal sealed record Lan(IPAddress Address, IPAddress Mask, string Name)
     }
 }
 
-internal sealed class Link(SslStream control, SslStream video, IPAddress peer, SslStream? exchange = null) : IDisposable
+internal sealed class Link(SslStream control, SslStream video, IPAddress peer, SslStream? exchange = null,
+    SslStream? audio = null) : IDisposable
 {
     // Advertise support inside the authenticated challenge. Older viewers
     // answer with role 1 and still join just the control and video streams.
     private static ReadOnlySpan<byte> ExchangeMarker => "LFC-X01!"u8;
+    private static ReadOnlySpan<byte> AudioMarker => "AU01"u8;
     public readonly SslStream Control = control;
     public readonly SslStream Video = video;
     public readonly SslStream? Exchange = exchange;
+    public readonly SslStream? Audio = audio;
     public readonly IPAddress Peer = peer;
 
     public void Dispose()
@@ -57,6 +60,7 @@ internal sealed class Link(SslStream control, SslStream video, IPAddress peer, S
         Control.Dispose();
         Video.Dispose();
         Exchange?.Dispose();
+        Audio?.Dispose();
     }
 
     private const string Alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -106,7 +110,7 @@ internal sealed class Link(SslStream control, SslStream video, IPAddress peer, S
     }
 
     public static async Task<Link> Listen(Lan lan, string code, Action<string> status,
-        CancellationToken ct, int port = Lan.Port, Action<int>? ready = null)
+        CancellationToken ct, int port = Lan.Port, Action<int>? ready = null, bool sound = false)
     {
         using var cert = NewCertificate();
         using var listener = new TcpListener(lan.Address, port);
@@ -120,20 +124,23 @@ internal sealed class Link(SslStream control, SslStream video, IPAddress peer, S
             if (!lan.Contains(peer)) { tcp.Dispose(); continue; }
             using var timeout = Deadline(ct);
             var token = timeout.Token;
-            SslStream? control = null, video = null, exchange = null;
+            SslStream? control = null, video = null, exchange = null, audio = null;
             try
             {
                 control = Wrap(tcp);
                 await control.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = cert }, token);
                 var nonce = RandomNumberGenerator.GetBytes(32);
                 ExchangeMarker.CopyTo(nonce);
+                if (sound) AudioMarker.CopyTo(nonce.AsSpan(ExchangeMarker.Length));
                 await control.WriteAsync(nonce, token);
                 var answer = new byte[32];
                 await control.ReadExactlyAsync(answer, token);
-                bool sharing = CryptographicOperations.FixedTimeEquals(answer, Proof(code, cert, nonce, 3));
+                // Role pairs 1/2, 3/4, 5/6 cover basic, exchange and exchange+audio.
+                bool withAudio = sound && CryptographicOperations.FixedTimeEquals(answer, Proof(code, cert, nonce, 5));
+                bool sharing = withAudio || CryptographicOperations.FixedTimeEquals(answer, Proof(code, cert, nonce, 3));
                 if (!sharing && !CryptographicOperations.FixedTimeEquals(answer, Proof(code, cert, nonce, 1)))
                     throw new AuthenticationException("连接码不匹配，请核对被控电脑显示的连接码。");
-                await control.WriteAsync(Proof(code, cert, nonce, sharing ? (byte)4 : (byte)2), token);
+                await control.WriteAsync(Proof(code, cert, nonce, (byte)(withAudio ? 6 : sharing ? 4 : 2)), token);
                 async Task<SslStream> Join()
                 {
                     var ticket = RandomNumberGenerator.GetBytes(32);
@@ -156,12 +163,14 @@ internal sealed class Link(SslStream control, SslStream video, IPAddress peer, S
                 }
                 video = await Join();
                 if (sharing) exchange = await Join();
-                return new Link(control, video, peer, exchange);
+                if (withAudio) audio = await Join();
+                return new Link(control, video, peer, exchange, audio);
             }
             catch (Exception e) when (e is IOException or SocketException or AuthenticationException or OperationCanceledException)
             {
                 System.Diagnostics.Trace.TraceWarning("Pairing: {0}", e);
                 tcp.Dispose();
+                audio?.Dispose();
                 exchange?.Dispose();
                 control?.Dispose();
                 video?.Dispose();
@@ -172,7 +181,7 @@ internal sealed class Link(SslStream control, SslStream video, IPAddress peer, S
     }
 
     public static async Task<Link> Connect(Lan lan, IPAddress peer, string code,
-        CancellationToken ct, int port = Lan.Port)
+        CancellationToken ct, int port = Lan.Port, bool sound = false)
     {
         if (!lan.Contains(peer)) throw new ArgumentException("请选择与目标在同一网段的网卡。");
         if (code.Length != 12 || code.Any(c => !Alphabet.Contains(c))) throw new ArgumentException("请输入完整的 12 位连接码。");
@@ -180,7 +189,7 @@ internal sealed class Link(SslStream control, SslStream video, IPAddress peer, S
         var token = timeout.Token;
         var tcp = new TcpClient(new IPEndPoint(lan.Address, 0));
         using var cleanup = token.Register(tcp.Dispose);
-        SslStream? control = null, video = null, exchange = null;
+        SslStream? control = null, video = null, exchange = null, audio = null;
         try
         {
             await tcp.ConnectAsync(peer, port, token);
@@ -191,8 +200,10 @@ internal sealed class Link(SslStream control, SslStream video, IPAddress peer, S
             var nonce = new byte[32];
             await control.ReadExactlyAsync(nonce, token);
             bool sharing = nonce.AsSpan().StartsWith(ExchangeMarker);
-            await control.WriteAsync(Proof(code, cert, nonce, sharing ? (byte)3 : (byte)1), token);
-            try { await Expect(control, Proof(code, cert, nonce, sharing ? (byte)4 : (byte)2), token); }
+            bool withAudio = sound && sharing && nonce.AsSpan(ExchangeMarker.Length).StartsWith(AudioMarker);
+            byte role = (byte)(withAudio ? 5 : sharing ? 3 : 1);
+            await control.WriteAsync(Proof(code, cert, nonce, role), token);
+            try { await Expect(control, Proof(code, cert, nonce, (byte)(role + 1)), token); }
             catch (IOException) { throw new AuthenticationException("配对失败，请核对连接码。"); }
             async Task<SslStream> Join()
             {
@@ -213,11 +224,13 @@ internal sealed class Link(SslStream control, SslStream video, IPAddress peer, S
             }
             video = await Join();
             if (sharing) exchange = await Join();
-            return new Link(control, video, peer, exchange);
+            if (withAudio) audio = await Join();
+            return new Link(control, video, peer, exchange, audio);
         }
         catch
         {
             tcp.Dispose();
+            audio?.Dispose();
             exchange?.Dispose();
             control?.Dispose();
             video?.Dispose();
