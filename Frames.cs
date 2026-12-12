@@ -113,24 +113,30 @@ internal sealed class FrameEncoder(Preset preset) : IDisposable
     }
 }
 
-internal readonly record struct FrameInfo(int Width, int Height, int Bytes, bool Dxgi, double HostMs, double DecodeMs);
+internal readonly record struct FrameInfo(int Width, int Height, int Bytes, bool Dxgi, double HostMs, double DecodeMs, bool H264 = false);
 
-internal sealed class FrameDecoder : IDisposable
+internal sealed class FrameDecoder(Preset mode) : IDisposable
 {
     private readonly byte[] _header = new byte[Frames.Header];
     private SKBitmap? _canvas;
+    private GameDecoder? _video;
+    private bool _desktop;
     private record struct SpanInfo(int Row, int Left, int Width, int Offset, int Length);
     public SKBitmap Canvas => _canvas!;
 
-    public async Task<FrameInfo> Read(Stream stream, CancellationToken ct)
+    public async Task<FrameInfo?> Read(Stream stream, CancellationToken ct)
     {
         await stream.ReadExactlyAsync(_header, ct);
         int length = BitConverter.ToInt32(_header), width = BitConverter.ToInt32(_header, 4);
         int height = BitConverter.ToInt32(_header, 8), count = BitConverter.ToInt32(_header, 12);
         Frames.CheckSize(width, height);
         int rows = (height + Frames.Band - 1) / Frames.Band;
-        if (length is <= 0 or > Frames.MaxBytes || count < 1 || count > rows ||
-            (_canvas == null ? count != rows : _canvas.Width != width || _canvas.Height != height))
+        int format = BitConverter.ToInt32(_header, 16);
+        bool h264 = format == 2 && count == 0;
+        if (length is <= 0 or > Frames.MaxBytes ||
+            (_canvas != null && (_canvas.Width != width || _canvas.Height != height)) ||
+            (h264 ? (!mode.IsGame() || _desktop || length > GameVideo.Limit || width > 1920 || height > 1920)
+                  : (format is not (0 or 1) || count < 1 || count > rows || (!_desktop && count != rows))))
             throw new InvalidDataException("画面数据无效。");
 
         var buffer = ArrayPool<byte>.Shared.Rent(length);
@@ -138,6 +144,16 @@ internal sealed class FrameDecoder : IDisposable
         {
             await stream.ReadExactlyAsync(buffer.AsMemory(0, length), ct);
             long start = Stopwatch.GetTimestamp();
+            if (h264)
+            {
+                _video ??= new GameDecoder(mode.Rate());
+                _canvas ??= Frames.Allocate(width, height);
+                if (!_video.Decode(buffer, length, _canvas)) return null;
+                return new FrameInfo(width, height, length + Frames.Header, true,
+                    BitConverter.ToInt32(_header, 20) / 1000d, Stopwatch.GetElapsedTime(start).TotalMilliseconds, true);
+            }
+            _video?.Dispose();
+            _video = null;
             var strips = new SpanInfo[count];
             int prev = -1, offset = 0;
             for (int i = 0; i < count; i++)
@@ -147,12 +163,13 @@ internal sealed class FrameDecoder : IDisposable
                 int w = BitConverter.ToInt32(buffer, offset + 8), bytes = BitConverter.ToInt32(buffer, offset + 12);
                 offset += 16;
                 if (row <= prev || row >= rows || left < 0 || w < 1 || w > width || left > width - w ||
-                    (_canvas == null && w != width) || bytes < 1 || bytes > length - offset) throw new InvalidDataException();
+                    (!_desktop && w != width) || bytes < 1 || bytes > length - offset) throw new InvalidDataException();
                 strips[i] = new(row, left, w, offset, bytes);
                 offset += bytes;
                 prev = row;
             }
             if (offset != length) throw new InvalidDataException();
+            _desktop = true;
             _canvas ??= Frames.Allocate(width, height);
             var dest = _canvas.GetPixels();
             int stride = _canvas.RowBytes;
@@ -166,11 +183,11 @@ internal sealed class FrameDecoder : IDisposable
                     codec.GetPixels(info, dest + stride * y + 4 * s.Left, stride, SKCodecOptions.Default) != SKCodecResult.Success)
                     throw new InvalidDataException("画面解码失败。");
             });
-            return new(width, height, length + Frames.Header, BitConverter.ToInt32(_header, 16) == 1,
+            return new FrameInfo(width, height, length + Frames.Header, format == 1,
                 BitConverter.ToInt32(_header, 20) / 1000d, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
         }
         finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
-    public void Dispose() => _canvas?.Dispose();
+    public void Dispose() { _video?.Dispose(); _canvas?.Dispose(); }
 }

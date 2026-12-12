@@ -13,6 +13,8 @@ internal sealed class Viewer : Form, IMessageFilter
     private readonly Panel _bar;
     private readonly Label _stats;
     private readonly Button _mode;
+    private readonly Button _mouseMode;
+    private readonly RelativeMouse _relative = new();
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
     private readonly ToolTip _detail = new();
     private readonly Stopwatch _period = new();
@@ -21,6 +23,7 @@ internal sealed class Viewer : Form, IMessageFilter
     private long _bytes;
     private bool _interactive = true;
     private bool _full;
+    private bool _game;
     private FormWindowState _oldState;
     private Rectangle _oldBounds;
 
@@ -42,17 +45,21 @@ internal sealed class Viewer : Form, IMessageFilter
         Controls.Add(_bar);
         _stats = Theme.TextAt(_bar, "正在接收第一帧…", 12, 0, 740, 50, 9.5f, false, Color.White);
         _stats.AutoEllipsis = true;
+        _mouseMode = Theme.Action(_bar, "锁鼠 F10", 0, 7, 106, 36, Theme.Muted);
+        _mouseMode.Visible = false;
         _mode = Theme.Action(_bar, "只看 F12", 0, 7, 106, 36, Theme.Accent);
         var expand = Theme.Action(_bar, "全屏 F11", 0, 7, 106, 36, Theme.Muted);
         var close = Theme.Action(_bar, "断开", 0, 7, 70, 36, Theme.Stop);
-        _bar.Resize += (_, _) =>
+        _bar.Layout += (_, _) =>
         {
             int space = Math.Max(4, _bar.Height / 7);
             close.Left = _bar.Width - close.Width - space;
             expand.Left = close.Left - expand.Width - space;
             _mode.Left = expand.Left - _mode.Width - space;
-            _stats.Width = Math.Max(0, _mode.Left - _stats.Left - space);
+            _mouseMode.Left = _mode.Left - _mouseMode.Width - space;
+            _stats.Width = Math.Max(0, (_game ? _mouseMode.Left : _mode.Left) - _stats.Left - space);
         };
+        _mouseMode.Click += (_, _) => ToggleRelative();
         _mode.Click += (_, _) => ToggleInput();
         expand.Click += (_, _) => ToggleFullScreen();
         close.Click += (_, _) => Close();
@@ -65,11 +72,16 @@ internal sealed class Viewer : Form, IMessageFilter
             if (!_screen.Capture && MouseButtons != MouseButtons.None) ReleaseKeys();
         };
         Deactivate += (_, _) => ReleaseKeys();
+        _screen.Resize += (_, _) => { if (_relative.Enabled) ReleaseKeys(); };
+        _screen.LostFocus += (_, _) => ReleaseKeys();
         _timer.Tick += (_, _) => UpdateStats();
     }
 
     public async Task Play(Link link, Preset preset)
     {
+        _game = preset.IsGame();
+        _mouseMode.Visible = _game;
+        if (_game) Text += "   ·   F10 锁定 / 释放鼠标";
         Application.AddMessageFilter(this);
         _period.Start();
         _timer.Start();
@@ -93,6 +105,7 @@ internal sealed class Viewer : Form, IMessageFilter
         }
         finally
         {
+            _relative.Dispose();
             Application.RemoveMessageFilter(this);
             _timer.Stop();
         }
@@ -108,7 +121,8 @@ internal sealed class Viewer : Form, IMessageFilter
         string rtt = ping >= 0 ? $"{ping:F1} ms" : "…";
         string rate = _updates == 0 ? "静止" : $"{_updates / seconds:F0} 帧/秒";
         string ack = _session.FrameRoundTrip > 0 ? $"{_session.FrameRoundTrip:F1} ms" : "…";
-        _stats.Text = $"往返 {rtt}    画面回执 {ack}    {rate}    主机 {f.HostMs:F1} ms    解码 {f.DecodeMs:F1} ms    {_bytes * 8e-6 / seconds:F1} Mbps    {(f.Dxgi ? "DXGI" : "GDI")}  {f.Width}×{f.Height}";
+        string mode = f.H264 ? "H.264 硬件" : _game ? "已回退 JPEG" : "桌面 JPEG";
+        _stats.Text = $"{mode}    {rate}    往返 {rtt}    画面回执 {ack}    主机 {f.HostMs:F1} ms    解码 {f.DecodeMs:F1} ms    {_bytes * 8e-6 / seconds:F1} Mbps    {(f.Dxgi ? "DXGI" : "GDI")}  {f.Width}×{f.Height}";
         _detail.SetToolTip(_stats, _stats.Text + "\r\n画面回执为上次采集开始至绘制确认返回的耗时，含回程，不含显示器响应。");
         _updates = 0;
         _bytes = 0;
@@ -118,6 +132,7 @@ internal sealed class Viewer : Form, IMessageFilter
     {
         ReleaseKeys();
         _interactive = !_interactive;
+        _mouseMode.Enabled = _interactive;
         _mode.Text = _interactive ? "只看 F12" : "控制 F12";
         _screen.Cursor = _interactive ? Cursors.Default : Cursors.No;
         _screen.Focus();
@@ -147,18 +162,51 @@ internal sealed class Viewer : Form, IMessageFilter
         _screen.Focus();
     }
 
-    private void ReleaseKeys() => _session.Send(new(Op.Release));
+    private void ReleaseKeys()
+    {
+        _session.Send(new(Op.Release));
+        if (!_relative.Enabled) return;
+        _relative.Dispose();
+        _mouseMode.Text = "锁鼠 F10";
+        _mouseMode.BackColor = Theme.Muted;
+    }
+
+    private void ToggleRelative()
+    {
+        if (!_game || !_interactive || !_screen.Ready || ActiveForm != this) return;
+        bool enter = !_relative.Enabled;
+        ReleaseKeys();
+        _screen.Focus();
+        if (!enter) return;
+        Point center = _screen.PointToScreen(new Point(_screen.Width / 2, _screen.Height / 2));
+        if (!_relative.Begin(Handle, center))
+        {
+            MessageBox.Show(this, "无法接收相对鼠标输入，仍可使用普通指针。", "LocalFurtherCtrl");
+            return;
+        }
+        _mouseMode.Text = "释放 F10";
+        _mouseMode.BackColor = Theme.Stop;
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x00FF && _relative.Enabled && ActiveForm == this)
+            _relative.Forward(m.LParam, _session);
+        base.WndProc(ref m);
+    }
 
     public bool PreFilterMessage(ref Message m)
     {
         if (ActiveForm != this || m.Msg is not (0x100 or 0x101 or 0x104 or 0x105)) return false;
         bool down = m.Msg is 0x100 or 0x104;
         var key = (Keys)(int)m.WParam;
-        if (key is Keys.F11 or Keys.F12)
+        if (key is Keys.F11 or Keys.F12 || (_game && key == Keys.F10))
         {
             if (down && ((long)m.LParam & (1L << 30)) == 0)
             {
-                if (key == Keys.F11) ToggleFullScreen(); else ToggleInput();
+                if (key == Keys.F10) ToggleRelative();
+                else if (key == Keys.F11) ToggleFullScreen();
+                else ToggleInput();
             }
             return true;
         }
@@ -177,6 +225,12 @@ internal sealed class Viewer : Form, IMessageFilter
         {
             MouseButtons.Left => 1, MouseButtons.Right => 2, MouseButtons.Middle => 3, _ => 0
         };
+        if (_relative.Enabled)
+        {
+            if (op != Op.Move)
+                _session.Send(new(op switch { Op.Down => Op.RelativeDown, Op.Up => Op.RelativeUp, _ => Op.RelativeWheel }, C: value));
+            return;
+        }
         int x = (int)Math.Clamp((e.X - rect.X) * 65535L / Math.Max(1, rect.Width - 1), 0, 65535);
         int y = (int)Math.Clamp((e.Y - rect.Y) * 65535L / Math.Max(1, rect.Height - 1), 0, 65535);
         _session.Send(new(op, x, y, value));
@@ -184,13 +238,14 @@ internal sealed class Viewer : Form, IMessageFilter
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        _relative.Dispose();
         _stop.Cancel();
         base.OnFormClosing(e);
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { _timer.Dispose(); _detail.Dispose(); }
+        if (disposing) { _relative.Dispose(); _timer.Dispose(); _detail.Dispose(); }
         base.Dispose(disposing);
     }
 }

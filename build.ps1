@@ -1,3 +1,4 @@
+param([switch] $NativeOnly)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -8,6 +9,9 @@ try {
     & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
     cl.exe /nologo /O2 /MT /W4 /EHsc /LD /std:c++17 /Foobj/native/ native/capture.cpp d3d11.lib dxgi.lib user32.lib /link /OUT:obj/native/LfcCapture.dll /IMPLIB:obj/native/capture.lib
     if ($LASTEXITCODE) { throw 'DXGI build failed.' }
+    cl.exe /nologo /O2 /MT /W4 /EHsc /LD /std:c++17 /Foobj/native/ native/encode.cpp native/decode.cpp d3d11.lib dxgi.lib user32.lib ole32.lib mfplat.lib mfuuid.lib wmcodecdspuuid.lib strmiids.lib /link /OUT:obj/native/LfcVideo.dll /IMPLIB:obj/native/video.lib
+    if ($LASTEXITCODE) { throw 'Media Foundation build failed.' }
+    if ($NativeOnly) { return }
     dotnet publish LocalFurtherCtrl.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:NuGetAudit=false -p:DebugType=None -o dist
     if ($LASTEXITCODE) { throw 'Publish failed.' }
     $packages = (Get-Content -LiteralPath obj/project.assets.json -Raw | ConvertFrom-Json).packageFolders.PSObject.Properties.Name

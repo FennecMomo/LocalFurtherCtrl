@@ -1,0 +1,116 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using SkiaSharp;
+
+namespace LocalFurtherCtrl;
+
+internal static class GameVideo
+{
+    public const int Limit = 4 * 1024 * 1024;
+    public static bool IsGame(this Preset mode) => mode is Preset.Game60 or Preset.Game120;
+    public static int Rate(this Preset mode) => mode == Preset.Game120 ? 120 : 60;
+
+    [DllImport("LfcVideo")] public static extern int StartEncoder(int width, int height, int fps, out nint instance);
+    [DllImport("LfcVideo")] public static extern unsafe int EncodeDesktop(nint instance, byte* data, int capacity, out int length);
+    [DllImport("LfcVideo")] public static extern void CloseEncoder(nint instance);
+    [DllImport("LfcVideo")] public static extern int StartDecoder(int width, int height, int fps, out nint instance);
+    [DllImport("LfcVideo")] public static extern int DecodeFrame(nint instance, byte[] data, int length, nint pixels, int stride);
+    [DllImport("LfcVideo")] public static extern void CloseDecoder(nint instance);
+
+    public static bool Missing(Exception e) => e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException;
+}
+
+// A game session may switch once from H.264 to a complete JPEG desktop frame.
+// The dimensions stay fixed and the next JPEG is always a full refresh.
+internal sealed class VideoSender : IDisposable
+{
+    private readonly Preset _mode;
+    private readonly FrameEncoder _jpeg;
+    private IFrameSource? _source;
+    private nint _encoder;
+    private byte[]? _packet;
+
+    public int Rate => _encoder == 0 ? 60 : _mode.Rate();
+
+    public VideoSender(Preset mode, Func<Preset, IFrameSource>? create)
+    {
+        _mode = mode;
+        _jpeg = new FrameEncoder(mode.IsGame() ? Preset.Balanced : mode);
+        if (create != null) { _source = create(mode); return; }
+        if (!mode.IsGame()) return;
+        var target = DesktopSource.Target(mode, DesktopSource.Primary);
+        try
+        {
+            int hr = GameVideo.StartEncoder(target.Width, target.Height, mode.Rate(), out _encoder);
+            if (hr < 0) { Trace.TraceWarning("StartEncoder: {0:X8}", hr); return; }
+            _packet = new byte[Frames.Header + GameVideo.Limit];
+            BitConverter.TryWriteBytes(_packet.AsSpan(4), target.Width);
+            BitConverter.TryWriteBytes(_packet.AsSpan(8), target.Height);
+            // Zero strips and format 2 identify one complete H.264 access unit.
+            BitConverter.TryWriteBytes(_packet.AsSpan(16), 2);
+        }
+        catch (Exception e) when (GameVideo.Missing(e)) { Trace.TraceWarning("{0}", e.Message); }
+    }
+
+    public unsafe ReadOnlyMemory<byte> Next(long start, bool forceDesktop)
+    {
+        if (_encoder != 0)
+        {
+            if (!forceDesktop)
+            {
+                fixed (byte* buffer = _packet!)
+                {
+                    int hr = GameVideo.EncodeDesktop(_encoder, buffer + Frames.Header, GameVideo.Limit, out int length);
+                    if (hr >= 0)
+                    {
+                        if (length == 0) return default;
+                        BitConverter.TryWriteBytes(_packet, length);
+                        BitConverter.TryWriteBytes(_packet.AsSpan(20), (int)Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+                        return _packet.AsMemory(0, Frames.Header + length);
+                    }
+                    Trace.TraceWarning("EncodeDesktop: {0:X8}", hr);
+                }
+            }
+            GameVideo.CloseEncoder(_encoder);
+            _encoder = 0;
+            _packet = null;
+        }
+        _source ??= new DesktopSource(_mode);
+        var image = _source.Next();
+        return image == null ? default : _jpeg.Encode(image, start, _source.UsingDxgi);
+    }
+
+    public void Dispose()
+    {
+        if (_encoder != 0) GameVideo.CloseEncoder(_encoder);
+        _source?.Dispose();
+        _jpeg.Dispose();
+    }
+}
+
+internal sealed class GameDecoder(int fps) : IDisposable
+{
+    private nint _decoder;
+    private bool _failed;
+    public bool Decode(byte[] data, int length, SKBitmap canvas)
+    {
+        if (_failed) return false;
+        try
+        {
+            int hr = _decoder == 0 ? GameVideo.StartDecoder(canvas.Width, canvas.Height, fps, out _decoder) : 0;
+            if (hr >= 0) hr = GameVideo.DecodeFrame(_decoder, data, length, canvas.GetPixels(), canvas.RowBytes);
+            if (hr >= 0) return true;
+            Trace.TraceWarning("Game decoder: {0:X8}", hr);
+        }
+        catch (Exception e) when (GameVideo.Missing(e)) { Trace.TraceWarning("{0}", e.Message); }
+        _failed = true;
+        Dispose();
+        return false;
+    }
+
+    public void Dispose()
+    {
+        if (_decoder != 0) GameVideo.CloseDecoder(_decoder);
+        _decoder = 0;
+    }
+}

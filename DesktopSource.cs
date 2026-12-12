@@ -4,7 +4,7 @@ using SkiaSharp;
 
 namespace LocalFurtherCtrl;
 
-internal enum Preset { Fast, Balanced, Detail }
+internal enum Preset { Fast, Balanced, Detail, Game60, Game120 }
 
 internal interface IFrameSource : IDisposable
 {
@@ -25,6 +25,19 @@ internal sealed class DesktopSource : IFrameSource
     private readonly Bitmap _gdi;
     private bool _hasImage;
     public bool UsingDxgi => _capture != 0;
+    public static Size Primary => new(GetSystemMetrics(0), GetSystemMetrics(1));
+
+    public static Size Target(Preset preset, Size input)
+    {
+        int limit = preset switch { Preset.Fast => 1280, Preset.Detail => 8192, _ => 1920 };
+        double ratio = Math.Min(1d, (double)limit / Math.Max(input.Width, input.Height));
+        int Scale(int size)
+        {
+            int n = Math.Max(1, (int)Math.Round(size * ratio));
+            return preset.IsGame() ? Math.Max(2, n & ~1) : n;
+        }
+        return new Size(Scale(input.Width), Scale(input.Height));
+    }
 
     public DesktopSource(Preset preset)
     {
@@ -32,12 +45,11 @@ internal sealed class DesktopSource : IFrameSource
         Frames.CheckSize(width, height);
         _raw = Frames.Allocate(width, height);
         _gdi = new Bitmap(width, height, _raw.RowBytes, PixelFormat.Format32bppRgb, _raw.GetPixels());
-        int limit = preset switch { Preset.Fast => 1280, Preset.Balanced => 1920, _ => 8192 };
-        float ratio = (float)limit / Math.Max(width, height);
-        if (ratio < 1)
-            _scaled = Frames.Allocate(Math.Max(1, (int)Math.Round(width * ratio)), Math.Max(1, (int)Math.Round(height * ratio)));
+        var target = Target(preset, _gdi.Size);
+        if (target != _gdi.Size)
+            _scaled = Frames.Allocate(target.Width, target.Height);
         try { _capture = OpenDesktopCapture(width, height); }
-        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException) { }
+        catch (Exception e) when (GameVideo.Missing(e)) { }
     }
 
     public SKBitmap? Next()

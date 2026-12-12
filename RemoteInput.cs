@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace LocalFurtherCtrl;
 
-internal sealed class RemoteInput : IDisposable
+internal sealed class RemoteInput(bool game) : IDisposable
 {
     // Win64 INPUT layout. Only normal desktop mouse and keyboard input is used.
     [StructLayout(LayoutKind.Explicit, Size = 40)]
@@ -24,11 +24,13 @@ internal sealed class RemoteInput : IDisposable
 
     private static void Send(Input input) => SendInput(1, ref input, 40);
 
-    private static void Key(int key, int scan, bool down)
+    private void Key(int key, int scan, bool down)
     {
         // Bit 8 records an extended key such as right Ctrl or the arrow keys.
         uint flags = ((scan & 0x100) != 0 ? 1u : 0u) | (down ? 0u : 2u);
-        Send(new Input { Type = 1, Key = (ushort)key, Scan = (ushort)(scan & 255), KeyFlags = flags });
+        bool physical = game && (scan & 255) != 0 && key != (int)Keys.Pause;
+        Send(new Input { Type = 1, Key = physical ? (ushort)0 : (ushort)key,
+            Scan = (ushort)(scan & 255), KeyFlags = flags | (physical ? 8u : 0u) });
     }
 
     private static void Button(int button, bool down)
@@ -41,16 +43,23 @@ internal sealed class RemoteInput : IDisposable
     {
         switch (data.Op)
         {
+            case Op.Relative:
+                Send(new Input { X = data.A, Y = data.B, MouseFlags = 0x0001 });
+                break;
             case Op.Move:
             case Op.Down:
             case Op.Up:
             case Op.Wheel:
-                Send(new Input { X = Math.Clamp(data.A, 0, 65535), Y = Math.Clamp(data.B, 0, 65535), MouseFlags = 0x8001 });
-                if (data.Op == Op.Wheel)
+            case Op.RelativeDown:
+            case Op.RelativeUp:
+            case Op.RelativeWheel:
+                if (data.Op is Op.Move or Op.Down or Op.Up or Op.Wheel)
+                    Send(new Input { X = Math.Clamp(data.A, 0, 65535), Y = Math.Clamp(data.B, 0, 65535), MouseFlags = 0x8001 });
+                if (data.Op is Op.Wheel or Op.RelativeWheel)
                     Send(new Input { Data = data.C, MouseFlags = 0x0800 });
-                if (data.Op is Op.Down or Op.Up && data.C is >= 1 and <= 3)
+                if (data.Op is Op.Down or Op.Up or Op.RelativeDown or Op.RelativeUp && data.C is >= 1 and <= 3)
                 {
-                    bool down = data.Op == Op.Down;
+                    bool down = data.Op is Op.Down or Op.RelativeDown;
                     if (down) _buttons.Add(data.C);
                     else if (!_buttons.Remove(data.C)) return;
                     Button(data.C, down);

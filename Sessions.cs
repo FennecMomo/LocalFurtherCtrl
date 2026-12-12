@@ -9,7 +9,8 @@ namespace LocalFurtherCtrl;
 
 internal enum Op
 {
-    Start = 1, Ping, Pong, Presented, Move, Down, Up, Wheel, KeyDown, KeyUp, Release
+    Start = 1, Ping, Pong, Presented, Move, Down, Up, Wheel, KeyDown, KeyUp, Release,
+    UseDesktop, Relative, RelativeDown, RelativeUp, RelativeWheel
 }
 
 internal readonly record struct MessageData(Op Op, int A = 0, int B = 0, int C = 0)
@@ -60,9 +61,10 @@ internal static class Sessions
         var first = await MessageData.Read(link.Control, ct);
         if (first.Op != Op.Start || !Enum.IsDefined((Preset)first.A)) throw new InvalidDataException("不支持的画面模式。");
         var preset = (Preset)first.A;
-        using var input = new RemoteInput();
+        using var input = new RemoteInput(preset.IsGame());
         using var window = new SemaphoreSlim(2, 2);
         var outstanding = new ConcurrentQueue<long>();
+        bool useDesktop = false;
         await Run(link, ct, async token =>
         {
             int lastFrameUs = 0;
@@ -72,8 +74,10 @@ internal static class Sessions
                 switch (data.Op)
                 {
                     case Op.Presented:
+                    case Op.UseDesktop:
                         if (!outstanding.TryDequeue(out var start)) throw new InvalidDataException("画面回执异常。");
-                        lastFrameUs = (int)Math.Min(int.MaxValue, Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+                        if (data.Op == Op.UseDesktop) Volatile.Write(ref useDesktop, true);
+                        else lastFrameUs = (int)Math.Min(int.MaxValue, Stopwatch.GetElapsedTime(start).TotalMicroseconds);
                         window.Release();
                         break;
                     case Op.Ping:
@@ -86,18 +90,15 @@ internal static class Sessions
             }
         }, async token =>
         {
-            using var source = create?.Invoke(preset) ?? new DesktopSource(preset);
-            using var encoder = new FrameEncoder(preset);
+            using var sender = new VideoSender(preset, create);
             using var clock = new FrameClock();
             while (true)
             {
                 await window.WaitAsync(token);
-                clock.Wait();
+                clock.Wait(sender.Rate);
                 token.ThrowIfCancellationRequested();
                 long start = Stopwatch.GetTimestamp();
-                var image = source.Next();
-                if (image == null) { window.Release(); continue; }
-                var packet = encoder.Encode(image, start, source.UsingDxgi);
+                var packet = sender.Next(start, Volatile.Read(ref useDesktop));
                 if (packet.IsEmpty) { window.Release(); continue; }
                 outstanding.Enqueue(start);
                 await link.Video.WriteAsync(packet, token);
@@ -118,9 +119,9 @@ internal sealed class FrameClock : IDisposable
 
     private readonly SafeWaitHandle _timer = Create(0, 0, 2, 0x1F0003);
     private long _last;
-    public void Wait()
+    public void Wait(int fps)
     {
-        long due = Stopwatch.GetElapsedTime(_last).Ticks - TimeSpan.TicksPerSecond / 60;
+        long due = Stopwatch.GetElapsedTime(_last).Ticks - TimeSpan.TicksPerSecond / fps;
         if (due < 0)
         {
             if (!_timer.IsInvalid && Set(_timer, ref due, 0, 0, 0, false)) WaitOne(_timer, 30);
@@ -142,14 +143,20 @@ internal sealed class ViewerSession
     public double RoundTrip => Volatile.Read(ref _roundTrip);
     public double FrameRoundTrip => Volatile.Read(ref _frameUs) / 1000d;
 
-    // Coalesce only adjacent motion. A press/release always carries its own coordinates.
+    // The last absolute point wins. Relative motion must retain the total distance.
     public void Send(MessageData data)
     {
         lock (_gate)
         {
-            if (data.Op == Op.Move && _lastMove != null) { _lastMove.Data = data; return; }
+            if (_lastMove != null && _lastMove.Data.Op == data.Op)
+            {
+                var last = _lastMove.Data;
+                _lastMove.Data = data.Op == Op.Relative
+                    ? new(Op.Relative, last.A + data.A, last.B + data.B) : data;
+                return;
+            }
             var item = new Item(data);
-            _lastMove = data.Op == Op.Move ? item : null;
+            _lastMove = data.Op is Op.Move or Op.Relative ? item : null;
             if (!_queue.Writer.TryWrite(item))
                 _queue.Writer.TryComplete(new IOException("输入通道拥堵，连接已结束。"));
         }
@@ -190,11 +197,12 @@ internal sealed class ViewerSession
             }
         }, async token =>
         {
-            using var decoder = new FrameDecoder();
+            using var decoder = new FrameDecoder(preset);
             while (true)
             {
                 var frame = await decoder.Read(link.Video, token);
-                await present(decoder.Canvas, frame);
+                if (frame == null) { Send(new(Op.UseDesktop)); continue; }
+                await present(decoder.Canvas, frame.Value);
                 Send(new(Op.Presented));
             }
         });

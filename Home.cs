@@ -88,7 +88,8 @@ internal sealed class Home : Form
         _password.CharacterCasing = CharacterCasing.Upper;
         Theme.TextAt(client, "画面模式", 22, 203, 82, 32, 10, true, Theme.Muted);
         _preset = Choice(client, 112, 205, 248);
-        _preset.Items.AddRange(["流畅  ·  最长边 1280", "均衡  ·  最长边 1920", "清晰  ·  原始分辨率"]);
+        _preset.Items.AddRange(["桌面流畅  ·  1280", "桌面均衡  ·  1920", "桌面清晰  ·  原始分辨率",
+            "游戏 / 3D  ·  60 帧", "游戏 / 3D  ·  120 帧"]);
         _preset.SelectedIndex = 1;
         _connect = Theme.Action(client, "连接并控制", 24, 270, 336, 46, Theme.Accent);
         _connect.Click += async (_, _) => await Toggle(false);
