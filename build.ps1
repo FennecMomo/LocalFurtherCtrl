@@ -27,8 +27,8 @@ try {
         }
     }
     if (!(Test-Path -LiteralPath "$Output/SkiaSharp-NOTICES.txt")) { throw 'Missing notices.' }
-    Copy-Item -LiteralPath README.md -Destination "$Output/README.md"
-    $files = 'LocalFurtherCtrl.exe','README.md','THIRD-PARTY.txt','SkiaSharp-NOTICES.txt' | ForEach-Object { Join-Path $Output $_ }
+    Copy-Item -LiteralPath 'README.md','LICENSE' -Destination $Output
+    $files = 'LocalFurtherCtrl.exe','README.md','LICENSE','THIRD-PARTY.txt','SkiaSharp-NOTICES.txt' | ForEach-Object { Join-Path $Output $_ }
     Compress-Archive -LiteralPath $files -DestinationPath "$Output/LocalFurtherCtrl-win-x64.zip" -CompressionLevel NoCompression -Force
     Get-ChildItem -LiteralPath $Output
 } finally {
