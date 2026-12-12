@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PlatformTarget>x64</PlatformTarget>
+    <Version>0.1.0</Version>
+    <Product>LocalFurtherCtrl</Product>
+    <Description>局域网桌面直连</Description>
+    <DefaultItemExcludes>$(DefaultItemExcludes);dist/**;.work/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <ItemGroup>
+    <KnownILLinkPack Update="Microsoft.NET.ILLink.Tasks" ILLinkPackVersion="8.0.31" />
+    <PackageReference Include="SkiaSharp" Version="3.119.0" />
+    <Content Include="obj/native/LfcCapture.dll" Condition="Exists('obj/native/LfcCapture.dll')"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="THIRD-PARTY.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,256 @@
+using System.Diagnostics;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using SkiaSharp;
+
+namespace LocalFurtherCtrl;
+
+internal sealed class Viewer : Form, IMessageFilter
+{
+    private readonly ViewerSession _session = new();
+    private readonly CancellationTokenSource _stop;
+    private readonly DesktopView _screen;
+    private readonly Panel _bar;
+    private readonly Label _stats;
+    private readonly Button _mode;
+    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
+    private readonly ToolTip _detail = new();
+    private readonly Stopwatch _period = new();
+    private FrameInfo _lastFrame;
+    private int _updates;
+    private long _bytes;
+    private bool _interactive = true;
+    private bool _full;
+    private FormWindowState _oldState;
+    private Rectangle _oldBounds;
+
+    public Viewer(string peer, CancellationTokenSource stop)
+    {
+        _stop = stop;
+        Text = $"{peer}   ·   LocalFurtherCtrl   |   F11 全屏   ·   F12 切换只看";
+        Icon = Brand.Icon;
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        BackColor = Theme.Ink;
+        Size = new Size(1120, 720);
+        MinimumSize = new Size(720, 430);
+        WindowState = FormWindowState.Maximized;
+        StartPosition = FormStartPosition.CenterScreen;
+        _screen = new DesktopView { Dock = DockStyle.Fill, TabStop = true };
+        Controls.Add(_screen);
+        _bar = new Panel { Dock = DockStyle.Top, Height = 50 };
+        Controls.Add(_bar);
+        _stats = Theme.TextAt(_bar, "正在接收第一帧…", 12, 0, 740, 50, 9.5f, false, Color.White);
+        _stats.AutoEllipsis = true;
+        _mode = Theme.Action(_bar, "只看 F12", 0, 7, 106, 36, Theme.Accent);
+        var expand = Theme.Action(_bar, "全屏 F11", 0, 7, 106, 36, Theme.Muted);
+        var close = Theme.Action(_bar, "断开", 0, 7, 70, 36, Theme.Stop);
+        _bar.Resize += (_, _) =>
+        {
+            int space = Math.Max(4, _bar.Height / 7);
+            close.Left = _bar.Width - close.Width - space;
+            expand.Left = close.Left - expand.Width - space;
+            _mode.Left = expand.Left - _mode.Width - space;
+            _stats.Width = Math.Max(0, _mode.Left - _stats.Left - space);
+        };
+        _mode.Click += (_, _) => ToggleInput();
+        expand.Click += (_, _) => ToggleFullScreen();
+        close.Click += (_, _) => Close();
+        _screen.MouseMove += (_, e) => MouseEvent(Op.Move, e);
+        _screen.MouseDown += (_, e) => { _screen.Focus(); MouseEvent(Op.Down, e); };
+        _screen.MouseUp += (_, e) => MouseEvent(Op.Up, e);
+        _screen.MouseWheel += (_, e) => MouseEvent(Op.Wheel, e);
+        _screen.MouseCaptureChanged += (_, _) =>
+        {
+            if (!_screen.Capture && MouseButtons != MouseButtons.None) ReleaseKeys();
+        };
+        Deactivate += (_, _) => ReleaseKeys();
+        _timer.Tick += (_, _) => UpdateStats();
+    }
+
+    public async Task Play(Link link, Preset preset)
+    {
+        Application.AddMessageFilter(this);
+        _period.Start();
+        _timer.Start();
+        _screen.Focus();
+        try
+        {
+            await _session.Run(link, preset, (bitmap, frame) =>
+            {
+                _stop.Token.ThrowIfCancellationRequested();
+                // Complete the handoff before letting the decoder change its canvas.
+                Invoke(() =>
+                {
+                    if (IsDisposed || _stop.IsCancellationRequested) return;
+                    _screen.Present(bitmap);
+                    _lastFrame = frame;
+                    _updates++;
+                    _bytes += frame.Bytes;
+                });
+                return Task.CompletedTask;
+            }, _stop.Token);
+        }
+        finally
+        {
+            Application.RemoveMessageFilter(this);
+            _timer.Stop();
+        }
+    }
+
+    private void UpdateStats()
+    {
+        if (_lastFrame.Width == 0) return;
+        double seconds = _period.Elapsed.TotalSeconds;
+        _period.Restart();
+        var f = _lastFrame;
+        var ping = _session.RoundTrip;
+        string rtt = ping >= 0 ? $"{ping:F1} ms" : "…";
+        string rate = _updates == 0 ? "静止" : $"{_updates / seconds:F0} 帧/秒";
+        string ack = _session.FrameRoundTrip > 0 ? $"{_session.FrameRoundTrip:F1} ms" : "…";
+        _stats.Text = $"往返 {rtt}    画面回执 {ack}    {rate}    主机 {f.HostMs:F1} ms    解码 {f.DecodeMs:F1} ms    {_bytes * 8e-6 / seconds:F1} Mbps    {(f.Dxgi ? "DXGI" : "GDI")}  {f.Width}×{f.Height}";
+        _detail.SetToolTip(_stats, _stats.Text + "\r\n画面回执为上次采集开始至绘制确认返回的耗时，含回程，不含显示器响应。");
+        _updates = 0;
+        _bytes = 0;
+    }
+
+    private void ToggleInput()
+    {
+        ReleaseKeys();
+        _interactive = !_interactive;
+        _mode.Text = _interactive ? "只看 F12" : "控制 F12";
+        _screen.Cursor = _interactive ? Cursors.Default : Cursors.No;
+        _screen.Focus();
+    }
+
+    private void ToggleFullScreen()
+    {
+        ReleaseKeys();
+        _full = !_full;
+        if (_full)
+        {
+            var bounds = Screen.FromControl(this).Bounds;
+            _oldState = WindowState;
+            _oldBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            WindowState = FormWindowState.Normal;
+            FormBorderStyle = FormBorderStyle.None;
+            _bar.Hide();
+            Bounds = bounds;
+        }
+        else
+        {
+            FormBorderStyle = FormBorderStyle.Sizable;
+            Bounds = _oldBounds;
+            WindowState = _oldState;
+            _bar.Show();
+        }
+        _screen.Focus();
+    }
+
+    private void ReleaseKeys() => _session.Send(new(Op.Release));
+
+    public bool PreFilterMessage(ref Message m)
+    {
+        if (ActiveForm != this || m.Msg is not (0x100 or 0x101 or 0x104 or 0x105)) return false;
+        bool down = m.Msg is 0x100 or 0x104;
+        var key = (Keys)(int)m.WParam;
+        if (key is Keys.F11 or Keys.F12)
+        {
+            if (down && ((long)m.LParam & (1L << 30)) == 0)
+            {
+                if (key == Keys.F11) ToggleFullScreen(); else ToggleInput();
+            }
+            return true;
+        }
+        if (!_interactive || !_screen.Focused || !_screen.Ready) return false;
+        _session.Send(new(down ? Op.KeyDown : Op.KeyUp, (int)key, (int)((long)m.LParam >> 16) & 0x1ff));
+        return true;
+    }
+
+    private void MouseEvent(Op op, MouseEventArgs e)
+    {
+        if (!_interactive || !_screen.Ready || ActiveForm != this) return;
+        Rectangle rect = _screen.ImageBounds;
+        if (rect.Width < 1 || rect.Height < 1) return;
+        if (!rect.Contains(e.Location) && op != Op.Up && !(op == Op.Move && _screen.Capture)) return;
+        int value = op == Op.Wheel ? e.Delta : e.Button switch
+        {
+            MouseButtons.Left => 1, MouseButtons.Right => 2, MouseButtons.Middle => 3, _ => 0
+        };
+        int x = (int)Math.Clamp((e.X - rect.X) * 65535L / Math.Max(1, rect.Width - 1), 0, 65535);
+        int y = (int)Math.Clamp((e.Y - rect.Y) * 65535L / Math.Max(1, rect.Height - 1), 0, 65535);
+        _session.Send(new(op, x, y, value));
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        _stop.Cancel();
+        base.OnFormClosing(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { _timer.Dispose(); _detail.Dispose(); }
+        base.Dispose(disposing);
+    }
+}
+
+internal sealed class DesktopView : Control
+{
+    private SKBitmap? _pixels;
+    private Bitmap? _image;
+    public bool Ready => _image != null;
+
+    public DesktopView()
+    {
+        SetStyle(ControlStyles.Opaque | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+    }
+
+    public Rectangle ImageBounds
+    {
+        get
+        {
+            if (_image == null) return Rectangle.Empty;
+            double scale = Math.Min((double)Width / _image.Width, (double)Height / _image.Height);
+            int w = (int)Math.Round(_image.Width * scale), h = (int)Math.Round(_image.Height * scale);
+            return new((Width - w) / 2, (Height - h) / 2, w, h);
+        }
+    }
+
+    public void Present(SKBitmap image)
+    {
+        if (_image == null)
+        {
+            _pixels = Frames.Allocate(image.Width, image.Height);
+            _image = new Bitmap(image.Width, image.Height, _pixels.RowBytes, PixelFormat.Format32bppRgb, _pixels.GetPixels());
+        }
+        image.GetPixelSpan().CopyTo(_pixels!.GetPixelSpan());
+        Invalidate();
+        Update();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        if (_image == null) { g.Clear(Theme.Ink); return; }
+        var rect = ImageBounds;
+        using (var bars = new Region(ClientRectangle))
+        {
+            bars.Exclude(rect);
+            g.FillRegion(Brushes.Black, bars);
+        }
+        if (_image.Size == rect.Size) g.DrawImageUnscaled(_image, rect.Location);
+        else
+        {
+            g.InterpolationMode = InterpolationMode.Bilinear;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.DrawImage(_image, rect, 0, 0, _image.Width, _image.Height, GraphicsUnit.Pixel);
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { _image?.Dispose(); _pixels?.Dispose(); }
+        base.Dispose(disposing);
+    }
+}

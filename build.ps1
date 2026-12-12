@@ -1,0 +1,27 @@
+$ErrorActionPreference = 'Stop'
+Push-Location $PSScriptRoot
+try {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if (!$vs) { throw 'Install the Visual C++ x64 tools and Windows SDK.' }
+    $null = New-Item -ItemType Directory -Path obj/native -Force
+    & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+    cl.exe /nologo /O2 /MT /W4 /EHsc /LD /std:c++17 /Foobj/native/ native/capture.cpp d3d11.lib dxgi.lib user32.lib /link /OUT:obj/native/LfcCapture.dll /IMPLIB:obj/native/capture.lib
+    if ($LASTEXITCODE) { throw 'DXGI build failed.' }
+    dotnet publish LocalFurtherCtrl.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:NuGetAudit=false -p:DebugType=None -o dist
+    if ($LASTEXITCODE) { throw 'Publish failed.' }
+    $packages = (Get-Content -LiteralPath obj/project.assets.json -Raw | ConvertFrom-Json).packageFolders.PSObject.Properties.Name
+    foreach ($folder in $packages) {
+        $notices = Join-Path $folder 'skiasharp.nativeassets.win32/3.119.0/THIRD-PARTY-NOTICES.txt'
+        if (Test-Path -LiteralPath $notices) {
+            Copy-Item -LiteralPath $notices -Destination dist/SkiaSharp-NOTICES.txt
+            break
+        }
+    }
+    if (!(Test-Path -LiteralPath dist/SkiaSharp-NOTICES.txt)) { throw 'Missing notices.' }
+    Copy-Item -LiteralPath README.md -Destination dist/README.md
+    Compress-Archive -Path dist/LocalFurtherCtrl.exe,dist/README.md,dist/THIRD-PARTY.txt,dist/SkiaSharp-NOTICES.txt -DestinationPath dist/LocalFurtherCtrl-win-x64.zip -CompressionLevel NoCompression -Force
+    Get-ChildItem -LiteralPath dist
+} finally {
+    Pop-Location
+}
