@@ -17,9 +17,9 @@
   <ItemGroup>
     <KnownILLinkPack Update="Microsoft.NET.ILLink.Tasks" ILLinkPackVersion="8.0.31" />
     <PackageReference Include="SkiaSharp" Version="3.119.0" />
-    <Content Include="obj/native/LfcCapture.dll" Condition="Exists('obj/native/LfcCapture.dll')"
+    <Content Include="obj/native/LfcCapture.dll" TargetPath="LfcCapture.dll" Condition="Exists('obj/native/LfcCapture.dll')"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="obj/native/LfcVideo.dll" Condition="Exists('obj/native/LfcVideo.dll')"
+    <Content Include="obj/native/LfcVideo.dll" TargetPath="LfcVideo.dll" Condition="Exists('obj/native/LfcVideo.dll')"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="THIRD-PARTY.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
