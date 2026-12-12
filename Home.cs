@@ -1,9 +1,6 @@
-using System.ComponentModel;
-using System.Diagnostics;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Net.Sockets;
-using System.Security.Principal;
 
 namespace LocalFurtherCtrl;
 
@@ -40,19 +37,13 @@ internal static class Theme
 
 internal sealed partial class Home : Form
 {
-    private readonly bool _admin = IsAdministrator();
+    private readonly bool _admin = Program.IsAdministrator;
     private X509Certificate2? _identity;
     private Discovery? _discovery;
     private CancellationTokenSource? _running, _listener;
     private Task _waiting = Task.CompletedTask;
     private bool _closing, _updating, _host, _allow = true, _listening;
     private string _other = "";
-
-    private static bool IsAdministrator()
-    {
-        using var user = WindowsIdentity.GetCurrent();
-        return new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator);
-    }
 
     public Home()
     {
@@ -263,26 +254,8 @@ internal sealed partial class Home : Form
     private void RestartAsAdministrator()
     {
         if (_admin || _running != null) return;
-        string? exe = Environment.ProcessPath;
-        if (string.IsNullOrEmpty(exe) || Path.GetFileName(exe).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase))
-        {
-            Status("请从被控电脑右键单击 LocalFurtherCtrl.exe，选择「以管理员身份运行」。", true);
-            return;
-        }
-        try
-        {
-            using var elevated = Process.Start(new ProcessStartInfo(exe)
-            {
-                UseShellExecute = true, Verb = "runas", WorkingDirectory = Path.GetDirectoryName(exe)!
-            });
-            if (elevated != null) Close();
-            else Status("未能重新启动，仍为普通权限。", true);
-        }
-        catch (Win32Exception e) when (e.NativeErrorCode == 1223)
-        {
-            Status("已取消管理员启动，仍可使用普通权限共享。");
-        }
-        catch (Exception e) { Status($"未能重新启动。{e.Message}", true); }
+        if (Program.TryStartAsAdministrator(out var error)) Close();
+        else Status(error ?? "已取消管理员启动，仍可使用普通权限共享。", error != null);
     }
 
 

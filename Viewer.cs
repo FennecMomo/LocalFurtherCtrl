@@ -133,7 +133,10 @@ internal sealed partial class Viewer : Form, IMessageFilter
                 });
             }, frame =>
             {
-                Volatile.Write(ref _lastFrame, frame);
+                // The screen normally gets focus before it has a usable image.
+                // Activate the user's routing preference once the first frame is displayed.
+                if (Interlocked.Exchange(ref _lastFrame, frame) == null && !_stop.IsCancellationRequested)
+                    BeginInvoke(() => { if (!IsDisposed && !_stop.IsCancellationRequested) SyncRouting(); });
                 Interlocked.Increment(ref _updates);
                 Interlocked.Add(ref _bytes, frame.Bytes);
             }, _stop.Token, new Progress<bool>(SetDesktopPaused));

@@ -6,7 +6,7 @@ internal sealed partial class Viewer
     private readonly QuickBubble _bubble;
     private readonly RemoteShortcuts _shortcuts;
     private RemoteSound? _audio;
-    private bool _routing;
+    private bool _routing = true;
 
     private void SetupQuickMenu()
     {
@@ -73,7 +73,7 @@ internal sealed partial class Viewer
             sound.Checked = _audio?.Enabled == true;
             sound.Text = sound.Enabled ? "播放被控端声音" : "本次连接未启用声音";
             route.Enabled = manager.Enabled = desktop.Enabled = switcher.Enabled = CanControl;
-            route.Checked = route.Enabled && _routing;
+            route.Checked = _routing;
             watch.Text = _interactive ? "切换为只看" : "恢复控制";
             full.Text = _full ? "退出全屏" : "进入全屏";
             relative.Visible = _game;
