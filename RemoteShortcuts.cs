@@ -2,8 +2,9 @@ using System.Runtime.InteropServices;
 
 namespace LocalFurtherCtrl;
 
-// Only the focused viewer opts in. Ordinary typing continues through the
-// WinForms message filter. Never handle the secure attention sequence.
+// Only handle modifiers while the opted-in remote surface owns the foreground.
+// Windows does not see a local Shift tap or a local Ctrl+Shift/Alt+Shift chord.
+// Ordinary key messages still go through the viewer's WinForms filter.
 internal sealed class RemoteShortcuts(ViewerSession session) : IDisposable
 {
     private delegate nint Procedure(int code, nint message, nint data);
@@ -13,7 +14,6 @@ internal sealed class RemoteShortcuts(ViewerSession session) : IDisposable
     [DllImport("user32")] private static extern nint CallNextHookEx(nint handle, int code, nint message, nint data);
     [DllImport("user32")] private static extern nint GetForegroundWindow();
     [DllImport("user32")] private static extern nint GetFocus();
-    [DllImport("user32")] private static extern short GetAsyncKeyState(Keys key);
     [DllImport("kernel32", EntryPoint = "GetModuleHandleW")] private static extern nint CurrentModule(nint name);
 
     private readonly HashSet<Keys> _held = [];
@@ -29,30 +29,23 @@ internal sealed class RemoteShortcuts(ViewerSession session) : IDisposable
         return _hook != 0;
     }
 
-    internal static bool Matches(Keys key, bool alt, bool control) => key switch
-    {
-        Keys.LWin or Keys.RWin => true,
-        Keys.Tab or Keys.F4 or Keys.Space => alt,
-        Keys.Escape => alt || control,
-        _ => false
-    };
+    internal static bool Modifier(Keys key) => key is Keys.LWin or Keys.RWin
+        or Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey
+        or Keys.ControlKey or Keys.LControlKey or Keys.RControlKey
+        or Keys.Menu or Keys.LMenu or Keys.RMenu;
 
     private nint Process(int code, nint message, nint data)
     {
         if (code == 0 && _window != 0 && GetForegroundWindow() == _window && GetFocus() == _screen)
         {
             var key = (Keys)Marshal.ReadInt32(data);
-            if (key is Keys.LWin or Keys.RWin or Keys.Tab or Keys.F4 or Keys.Space or Keys.Escape)
+            if (Modifier(key))
             {
                 int flags = Marshal.ReadInt32(data, 8);
                 bool down = (flags & 0x80) == 0;
-                bool alt = (flags & 0x20) != 0 || GetAsyncKeyState(Keys.Menu) < 0;
-                bool take = down
-                    ? _held.Contains(key) || Matches(key, alt, GetAsyncKeyState(Keys.ControlKey) < 0)
-                    : _held.Remove(key);
-                if (take)
+                if (down || _held.Remove(key))
                 {
-                    if (down) _held.Add(key);
+                    if (down && !_held.Add(key)) return 1;
                     int scan = (Marshal.ReadInt32(data, 4) & 255) | ((flags & 1) << 8);
                     session.Send(new(down ? Op.KeyDown : Op.KeyUp, (int)key, scan));
                     return 1;

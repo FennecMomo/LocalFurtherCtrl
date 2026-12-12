@@ -41,14 +41,14 @@ internal sealed partial class Viewer
             Notice(_audio.Enabled ? "已开启被控端声音。" : "已静音，被控电脑仍可正常播放。");
             RefreshBubble();
         });
-        var route = Item("组合键发送到被控端", "", () =>
+        var route = Item("完全控制 · 快捷键交给远端", "", () =>
         {
             ReleaseKeys();
             _routing = !_routing;
-            Notice(_routing ? "已开启组合键转发。Ctrl+Alt+Delete 仍由本机处理。" : "已关闭组合键转发。");
+            Notice(_routing ? "完全控制已开启，Shift 等组合键由远端接收。Ctrl+Alt+Delete 仍由本机处理。" : "已退出完全控制。");
             SyncRouting();
         });
-        route.ToolTipText = "支持 Alt+Tab、Win+E、Win+D、Ctrl+Shift+Esc 等。只在远控画面获得焦点时生效。";
+        route.ToolTipText = "将 Shift、Ctrl、Alt、Win 交给远端输入法和应用。仅在远控画面获得焦点时生效。";
         _quick.Items.Add(new ToolStripSeparator());
         var manager = Item("打开远端任务管理器", "Ctrl+Shift+Esc", () =>
             SendChord((Keys.ControlKey, 0x1d), (Keys.ShiftKey, 0x2a), (Keys.Escape, 1)));
@@ -110,6 +110,7 @@ internal sealed partial class Viewer
             _routing = false;
             Notice("无法启用系统组合键转发，可使用气泡中的远端快捷操作。");
         }
+        _screen.ImeMode = _routing && _interactive ? ImeMode.Disable : ImeMode.Inherit;
         RefreshBubble();
     }
 

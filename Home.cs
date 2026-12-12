@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Net;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Net.Sockets;
 using System.Security.Principal;
 
@@ -36,16 +37,16 @@ internal static class Theme
     }
 }
 
-internal sealed class Home : Form
+
+internal sealed partial class Home : Form
 {
-    private readonly ComboBox _net, _preset;
-    private readonly Button _refresh, _share, _connect, _restart;
-    private readonly TextBox _address, _password, _code;
-    private readonly Label _status, _hostHint;
-    private readonly CheckBox _clipboard, _files, _sound;
-    private CancellationTokenSource? _running;
-    private bool _closing;
     private readonly bool _admin = IsAdministrator();
+    private X509Certificate2? _identity;
+    private Discovery? _discovery;
+    private CancellationTokenSource? _running, _listener;
+    private Task _waiting = Task.CompletedTask;
+    private bool _closing, _updating, _host, _allow = true, _listening;
+    private string _other = "";
 
     private static bool IsAdministrator()
     {
@@ -55,132 +56,210 @@ internal sealed class Home : Form
 
     public Home()
     {
-        SuspendLayout();
-        Text = "LocalFurtherCtrl  ·  局域网直连";
-        Icon = Brand.Icon;
-        AutoScaleDimensions = new SizeF(96, 96);
-        AutoScaleMode = AutoScaleMode.Dpi;
-        Font = Theme.Font(10);
-        ClientSize = new Size(840, 586);
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox = false;
-        StartPosition = FormStartPosition.CenterScreen;
-        BackColor = Color.FromArgb(241, 245, 247);
-
-        var mast = Theme.Place(this, new Panel { BackColor = Theme.Ink }, 0, 0, 840, 80);
-        Theme.Place(mast, new PictureBox { Image = Brand.Image, SizeMode = PictureBoxSizeMode.Zoom }, 28, 15, 50, 50);
-        Theme.TextAt(mast, "LocalFurtherCtrl", 91, 11, 345, 35, 17, true, Color.White);
-        Theme.TextAt(mast, "局域网远程桌面", 92, 45, 250, 23, 10, false, Color.FromArgb(169, 205, 206));
-        var badge = Theme.TextAt(mast, "本地直连   /   无中转", 560, 22, 250, 36, 11, true, Color.FromArgb(128, 230, 208));
-        badge.TextAlign = ContentAlignment.MiddleRight;
-
-        Theme.TextAt(this, "本机地址", 27, 95, 94, 34, 11, true);
-        _net = Choice(this, 124, 98, 572);
-        _refresh = Theme.Action(this, "刷新网卡", 710, 94, 102, 35, Theme.Muted);
+        BuildHome();
         _refresh.Click += (_, _) => RefreshNetworks();
-
-        var host = Theme.Place(this, new Panel { BackColor = Color.White }, 28, 146, 384, 338);
-        var client = Theme.Place(this, new Panel { BackColor = Color.White }, 428, 146, 384, 338);
-        Theme.TextAt(host, "共享这台电脑", 22, 16, 205, 34, 15, true);
-        var level = Theme.TextAt(host, _admin ? "管理员权限" : "普通权限", 234, 17, 126, 33, 10, true,
-            _admin ? Theme.Stop : Theme.Muted);
-        level.TextAlign = ContentAlignment.MiddleRight;
-        Theme.TextAt(host, _admin ? "对方也能操作管理员窗口，请仅与可信设备共享。" : "对方可查看主屏并操作普通权限窗口。",
-            23, 53, 348, 26, 9.5f, false, Theme.Muted);
-        Theme.TextAt(host, "本次连接码", 23, 95, 330, 24, 10, true, Theme.Muted);
-        var codeBox = Theme.Place(host, new Panel { BackColor = Color.FromArgb(234, 248, 245) }, 24, 126, 336, 60);
-        _code = Theme.Place(codeBox, new TextBox { ReadOnly = true, BorderStyle = BorderStyle.None,
-            BackColor = codeBox.BackColor, ForeColor = Theme.Accent, TextAlign = HorizontalAlignment.Center,
-            Font = Theme.Font(19, true, "Consolas"), Text = "---- ---- ----", TabStop = false }, 3, 14, 330, 35);
-        _hostHint = Theme.TextAt(host, "", 23, 194, 338, 62, 10, false, Theme.Muted);
-        _share = Theme.Action(host, "开始共享", 24, 270, 336, 46, Theme.Ink);
-        _share.Click += async (_, _) => await Toggle(true);
-        _restart = Theme.Action(host, "以管理员身份重启", 186, 270, 174, 46, Theme.Muted);
+        _net.SelectedIndexChanged += (_, _) => { if (!_updating) SelectNetwork(); };
         _restart.Click += (_, _) => RestartAsAdministrator();
-        _restart.Visible = !_admin;
-
-        Theme.TextAt(client, "控制另一台电脑", 22, 16, 330, 34, 15, true);
-        Theme.TextAt(client, "输入对方窗口显示的本机地址和连接码。", 23, 53, 345, 26, 10, false, Theme.Muted);
-        _address = Input(client, 93, "被控电脑 IPv4 地址");
-        _password = Input(client, 140, "12 位连接码");
-        _password.CharacterCasing = CharacterCasing.Upper;
-        Theme.TextAt(client, "画面模式", 22, 203, 82, 32, 10, true, Theme.Muted);
-        _preset = Choice(client, 112, 205, 248);
-        _preset.Items.AddRange(["流畅  ·  1280 自动硬编", "均衡  ·  1920 自动硬编", "清晰  ·  原始尺寸 JPEG",
-            "游戏 / 3D  ·  60 帧", "游戏 / 3D  ·  120 帧"]);
-        _preset.SelectedIndex = 1;
-        _connect = Theme.Action(client, "连接并控制", 24, 270, 336, 46, Theme.Accent);
-        _connect.Click += async (_, _) => await Toggle(false);
-
-        _clipboard = Theme.Place(this, new CheckBox { Checked = true, Text = "双向同步文字和图片",
-            ForeColor = Theme.Ink }, 28, 494, 190, 32);
-        _files = Theme.Place(this, new CheckBox { Checked = true, Text = "双向文件拖放",
-            ForeColor = Theme.Ink }, 226, 494, 150, 32);
-        _sound = Theme.Place(this, new CheckBox { Checked = true, Text = "传递被控端系统声音",
-            ForeColor = Theme.Ink }, 382, 494, 190, 32);
-        Theme.TextAt(this, "双方均勾选才生效，断开即停止。", 575, 494, 242, 32, 9, false, Theme.Muted);
-        _status = Theme.TextAt(this, "", 27, 528, 788, 53, 10, false, Theme.Muted);
-        SetBusy(null);
+        _sound.CheckedChanged += (_, _) => Arm();
+        _devices.Connect += peer => StartSession(peer, null);
+        _access.Click += (_, _) =>
+        {
+            if (_running != null)
+            {
+                if (_host) _allow = false;
+                _running.Cancel();
+                return;
+            }
+            _allow = !_allow;
+            Status(_allow ? "允许同网段运行本程序的设备连接本机。" : "已暂停本机接入，仍可连接其他设备。");
+            Arm();
+        };
         Shown += (_, _) => RefreshNetworks();
-        ResumeLayout(true);
-    }
-
-    private static ComboBox Choice(Control parent, int x, int y, int w) =>
-        Theme.Place(parent, new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
-            Font = Theme.Font(11), ForeColor = Theme.Ink, BackColor = Color.White }, x, y, w, 32);
-
-    private static TextBox Input(Control parent, int y, string hint)
-    {
-        var border = Theme.Place(parent, new Panel { BackColor = Color.FromArgb(218, 227, 231) }, 24, y, 336, 38);
-        var box = Theme.Place(border, new Panel { BackColor = Color.White }, 1, 1, 334, 36);
-        return Theme.Place(box, new TextBox { PlaceholderText = hint, Font = Theme.Font(11), MaxLength = 32,
-            BorderStyle = BorderStyle.None, ForeColor = Theme.Ink }, 10, 6, 314, 26);
+        UpdateControls();
     }
 
     private void RefreshNetworks()
     {
+        if (_running != null) return;
         try
         {
-            var previous = (_net.SelectedItem as Lan)?.Address;
+            _identity ??= Link.NewCertificate();
+            var previous = _net.SelectedItem as Lan;
             var networks = Lan.Available();
+            _updating = true;
             _net.Items.Clear();
             _net.Items.AddRange(networks);
-            if (networks.Length > 0) _net.SelectedIndex = Math.Max(0, Array.FindIndex(networks, n => n.Address.Equals(previous)));
-            Status(networks.Length > 0 ? "共享已关闭。两台电脑需连接到同一网段，优先选择有线网卡。" : "未找到局域网 IPv4 地址，请接入网络后刷新。");
+            if (networks.Length != 0)
+                _net.SelectedIndex = Math.Max(0, Array.FindIndex(networks, lan => lan.Address.Equals(previous?.Address)));
+            if (_discovery != null && previous == (_net.SelectedItem as Lan))
+            {
+                _discovery.Announce(true);
+                Status("已刷新，设备状态会自动更新。");
+                if (!_listening && _allow) Arm();
+            }
+            else SelectNetwork();
         }
-        catch (Exception e) { Status(e.Message, true); }
+        catch (Exception ex) { Status("无法初始化网络。" + ex.Message, true); }
+        finally { _updating = false; }
     }
 
-    private void Status(string text, bool error = false)
+    private void SelectNetwork()
     {
-        _status.Text = text;
-        _status.ForeColor = error ? Theme.Stop : Theme.Muted;
-    }
-
-    private void SetBusy(bool? host)
-    {
-        _clipboard.Enabled = _files.Enabled = _sound.Enabled = host == null;
-        _net.Enabled = _refresh.Enabled = _address.Enabled = _password.Enabled = _preset.Enabled = host == null;
-        bool offerRestart = !_admin && host == null;
-        _restart.Visible = offerRestart;
-        _share.Width = (offerRestart ? _restart.Left - Math.Max(6, _restart.Height / 5) : _restart.Right) - _share.Left;
-        _share.Enabled = host != false;
-        _connect.Enabled = host != true;
-        _share.Text = host == true ? "停止共享" : "开始共享";
-        _share.BackColor = host == true ? Theme.Stop : Theme.Ink;
-        _connect.Text = host == false ? "取消连接" : "连接并控制";
-        _connect.BackColor = host == false ? Theme.Stop : Theme.Accent;
-        if (host == null)
+        if (_running != null || _closing) return;
+        _listener?.Cancel();
+        _listening = false;
+        _discovery?.Dispose();
+        _discovery = null;
+        ShowPeers();
+        UpdateControls();
+        if (_net.SelectedItem is not Lan lan || _identity == null)
         {
-            _code.Text = "---- ---- ----";
-            _hostHint.Text = _admin
-                ? "开启后，把上方的 IPv4 地址和连接码\r\n告诉对方。断开后自动停止共享。"
-                : "一般操作直接开始共享。若要控制管理员窗口，\r\n请先在本机以管理员身份重启本程序。";
+            Status("未找到可用的局域网 IPv4 网卡，接入网络后请刷新。", true);
+            return;
+        }
+        try
+        {
+            _discovery = new Discovery(lan, Link.Identity(_identity), DeviceState.Paused);
+            _discovery.Changed += ShowPeers;
+            _discovery.Failed += message => Status(message, true);
+            _discovery.Start();
+            Status("已开启自动发现，另一台电脑也需要运行新版程序。");
+            Arm();
+        }
+        catch (SocketException ex)
+        {
+            Status(ex.SocketErrorCode == SocketError.AddressAlreadyInUse
+                ? "设备发现端口已占用，请关闭本机重复运行的程序并刷新。"
+                : "无法开启局域网发现，请检查网卡后刷新。", true);
         }
     }
 
-    // Only offered from the idle local window. No session, credentials or
-    // connection arguments are carried into the new process.
+    private void ShowPeers()
+    {
+        var peers = _discovery?.Peers ?? [];
+        _devices.SetPeers(peers);
+        _count.Text = $"{peers.Length} 台设备";
+    }
+
+    // Serialize listener replacement so a quick adapter/setting switch cannot
+    // bind the next listener before the previous one has released its socket.
+    private void Arm()
+    {
+        _listener?.Cancel();
+        _listening = false;
+        UpdateControls();
+        if (_discovery == null || _closing) return;
+        if (_running != null || !_allow)
+        {
+            _discovery.SetState(_running != null ? DeviceState.Busy : DeviceState.Paused);
+            return;
+        }
+        if (_net.SelectedItem is not Lan lan || _identity == null) return;
+        var stop = _listener = new CancellationTokenSource();
+        _waiting = WaitForPeer(_waiting, lan, _identity, _discovery, stop);
+    }
+
+    private async Task WaitForPeer(Task previous, Lan lan, X509Certificate2 identity,
+        Discovery discovery, CancellationTokenSource stop)
+    {
+        Link? incoming = null;
+        try
+        {
+            await previous;
+            stop.Token.ThrowIfCancellationRequested();
+            incoming = await Link.Listen(lan, identity, discovery.Lookup, stop.Token, _sound.Checked, ready: _ =>
+            {
+                _listening = true;
+                discovery.SetState(DeviceState.Ready);
+                UpdateControls();
+            });
+        }
+        catch (Exception) when (stop.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _allow = false;
+            _listening = false;
+            discovery.SetState(DeviceState.Paused);
+            UpdateControls();
+            Status(ex is SocketException ? "无法监听连接，请检查地址和端口 47182 是否已被占用。" : ex.Message, true);
+        }
+        finally
+        {
+            if (_listener == stop) _listener = null;
+            stop.Dispose();
+        }
+        if (incoming == null) return;
+        if (stop.IsCancellationRequested || _closing || _running != null || discovery != _discovery || !_allow)
+        { incoming.Dispose(); return; }
+        StartSession(null, incoming);
+    }
+
+    private async void StartSession(DevicePeer? device, Link? incoming)
+    {
+        if (_running != null || _closing || _identity == null || _net.SelectedItem is not Lan lan || _discovery == null)
+        { incoming?.Dispose(); return; }
+        if (device != null && (device.State != DeviceState.Ready || _discovery.Lookup(device.Address) != device.Fingerprint))
+        { Status("设备当前不可连接，请等待状态更新。"); return; }
+
+        using var cancel = _running = new CancellationTokenSource();
+        _host = incoming != null;
+        _other = device?.Name ?? _discovery.Peers.FirstOrDefault(d => d.Address.Equals(incoming!.Peer))?.Name
+            ?? incoming!.Peer.ToString();
+        var options = (_clipboard.Checked ? ShareOptions.Clipboard : ShareOptions.None)
+            | (_files.Checked ? ShareOptions.Files : ShareOptions.None);
+        Arm();
+        try
+        {
+            if (incoming != null)
+            {
+                using var link = incoming;
+                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                var caption = $"{_other}（{link.Peer}）正在控制本机。";
+                Text = caption + "  ·  LocalFurtherCtrl";
+                await using var share = await SessionShare.Open(link, true, options, s => Status(s), cancel.Token);
+                await using var sound = link.Audio == null ? null : new RemoteSound(link.Audio, true, s => Status(s), cancel.Token);
+                var inputState = new Progress<bool>(blocked =>
+                {
+                    if (_running != cancel) return;
+                    if (blocked) Status("Windows 未接收远程键鼠输入，请检查两边程序的权限等级。", true);
+                    else Status(caption);
+                });
+                await Sessions.Host(link, cancel.Token, inputState: inputState, share: share);
+            }
+            else
+            {
+                Status($"正在连接 {_other}（{device!.Address}）…");
+                _discovery.Announce(false, device.Address);
+                using var link = await Link.Connect(lan, _identity, device, cancel.Token, _sound.Checked);
+                cancel.Token.ThrowIfCancellationRequested();
+                using var viewer = new Viewer($"{_other}  ·  {link.Peer}", cancel);
+                Hide();
+                viewer.Show();
+                await viewer.Play(link, (Preset)_preset.SelectedIndex, options);
+            }
+            Status("本次连接已结束。");
+        }
+        catch (Exception) when (cancel.IsCancellationRequested)
+        { Status(_host && !_allow ? "已断开并暂停本机接入。" : "连接已断开。"); }
+        catch (EndOfStreamException) { Status("对方已断开连接。"); }
+        catch (AuthenticationException) { Status("设备身份已变化，请刷新列表后重新连接。", true); }
+        catch (SocketException) { Status("暂时无法连接，请检查对方状态和局域网防火墙。", true); }
+        catch (Exception ex) { Status(ex.GetBaseException().Message, true); }
+        finally
+        {
+            _running = null;
+            _host = false;
+            _other = "";
+            Text = WindowTitle;
+            if (_closing) BeginInvoke(Close);
+            else
+            {
+                Arm();
+                if (!Visible) { Show(); Activate(); }
+            }
+        }
+    }
+
     private void RestartAsAdministrator()
     {
         if (_admin || _running != null) return;
@@ -206,71 +285,34 @@ internal sealed class Home : Form
         catch (Exception e) { Status($"未能重新启动。{e.Message}", true); }
     }
 
-    private async Task Toggle(bool host)
-    {
-        if (_running != null) { _running.Cancel(); return; }
-        if (_net.SelectedItem is not Lan lan) { Status("请先选择本机网卡。", true); return; }
-
-        using var cancel = _running = new CancellationTokenSource();
-        var options = (_clipboard.Checked ? ShareOptions.Clipboard : ShareOptions.None)
-            | (_files.Checked ? ShareOptions.Files : ShareOptions.None);
-        SetBusy(host);
-        try
-        {
-            if (host)
-            {
-                var code = Link.GenerateCode();
-                _code.Text = $"{code[..4]} {code[4..8]} {code[8..]}";
-                _hostHint.Text = $"本机地址   {lan.Address}\r\n连接码仅供本次使用，可选中复制。";
-                using var link = await Link.Listen(lan, code, s => Status(s), cancel.Token, sound: _sound.Checked);
-                _code.Text = link.Peer.ToString();
-                _hostHint.Text = $"{link.Peer} 正在控制本机。\r\n系统声音共享{(link.Audio != null ? "已开启" : "已关闭")}，可随时停止共享。";
-                await using var share = await SessionShare.Open(link, true, options, s => Status(s), cancel.Token);
-                await using var sound = link.Audio == null ? null : new RemoteSound(link.Audio, true, s => Status(s), cancel.Token);
-                var inputState = new Progress<bool>(blocked =>
-                {
-                    if (_running != cancel) return;
-                    if (blocked) Status("Windows 未接收远程键鼠输入，请检查当前窗口与被控端的权限等级。", true);
-                    else Status("正在共享主屏和键鼠。关闭此窗口也会断开连接。");
-                });
-                await Sessions.Host(link, cancel.Token, inputState: inputState, share: share);
-            }
-            else
-            {
-                if (!IPAddress.TryParse(_address.Text.Trim(), out var target) || target.AddressFamily != AddressFamily.InterNetwork)
-                    throw new ArgumentException("请输入被控电脑的 IPv4 地址，例如 192.168.1.12。");
-                Status($"正在连接 {target} …");
-                using var link = await Link.Connect(lan, target, Link.CleanCode(_password.Text), cancel.Token, sound: _sound.Checked);
-                _password.Clear();
-                using var viewer = new Viewer(link.Peer.ToString(), cancel);
-                Hide();
-                viewer.Show();
-                await viewer.Play(link, (Preset)_preset.SelectedIndex, options);
-            }
-        }
-        catch (Exception) when (cancel.IsCancellationRequested) { Status("已断开，共享已关闭。"); }
-        catch (EndOfStreamException) { Status("对方已断开，共享已关闭。"); }
-        catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressAlreadyInUse)
-        { Status($"端口 {Lan.Port} 已被占用，请检查是否已经开启共享。", true); }
-        catch (SocketException) { Status("无法连接，请检查所选网卡、对方共享状态和专用网络防火墙。", true); }
-        catch (Exception e) { Status(e.GetBaseException().Message, true); }
-        finally
-        {
-            _running = null;
-            SetBusy(null);
-            if (_closing) BeginInvoke(Close);
-            else if (!Visible) { Show(); Activate(); }
-        }
-    }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (_running != null)
+        _closing = true;
+        _listener?.Cancel();
+        _running?.Cancel();
+        if (_running != null || !_waiting.IsCompleted)
         {
             e.Cancel = true;
-            _closing = true;
-            _running.Cancel();
+            if (_running == null) _ = CloseAfterListener();
         }
         base.OnFormClosing(e);
+    }
+
+    private async Task CloseAfterListener()
+    {
+        await _waiting;
+        if (!IsDisposed && IsHandleCreated) BeginInvoke(Close);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _listener?.Cancel();
+            _discovery?.Dispose();
+            _identity?.Dispose();
+        }
+        base.Dispose(disposing);
     }
 }
