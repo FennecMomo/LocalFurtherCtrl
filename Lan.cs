@@ -42,16 +42,21 @@ internal sealed record Lan(IPAddress Address, IPAddress Mask, string Name)
     }
 }
 
-internal sealed class Link(SslStream control, SslStream video, IPAddress peer) : IDisposable
+internal sealed class Link(SslStream control, SslStream video, IPAddress peer, SslStream? exchange = null) : IDisposable
 {
+    // Advertise support inside the authenticated challenge. Older viewers
+    // answer with role 1 and still join just the control and video streams.
+    private static ReadOnlySpan<byte> ExchangeMarker => "LFC-X01!"u8;
     public readonly SslStream Control = control;
     public readonly SslStream Video = video;
+    public readonly SslStream? Exchange = exchange;
     public readonly IPAddress Peer = peer;
 
     public void Dispose()
     {
         Control.Dispose();
         Video.Dispose();
+        Exchange?.Dispose();
     }
 
     private const string Alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -71,8 +76,8 @@ internal sealed class Link(SslStream control, SslStream video, IPAddress peer) :
         finally { CryptographicOperations.ZeroMemory(pfx); }
     }
 
-    // Both proofs cover the TLS leaf certificate and a fresh challenge. The second
-    // socket is pinned to this same certificate and joined using a private session key.
+    // Additional sockets are pinned to the same certificate and each requires
+    // its own random ticket delivered over the authenticated control channel.
     private static byte[] Proof(string code, X509Certificate cert, byte[] nonce, byte role)
     {
         byte[] binding = [.. "LFC1"u8, role, .. cert.GetCertHash(HashAlgorithmName.SHA256), .. nonce];
@@ -115,35 +120,49 @@ internal sealed class Link(SslStream control, SslStream video, IPAddress peer) :
             if (!lan.Contains(peer)) { tcp.Dispose(); continue; }
             using var timeout = Deadline(ct);
             var token = timeout.Token;
-            SslStream? control = null, video = null;
-            TcpClient? second = null;
+            SslStream? control = null, video = null, exchange = null;
             try
             {
-                var options = new SslServerAuthenticationOptions { ServerCertificate = cert };
                 control = Wrap(tcp);
-                await control.AuthenticateAsServerAsync(options, token);
+                await control.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = cert }, token);
                 var nonce = RandomNumberGenerator.GetBytes(32);
+                ExchangeMarker.CopyTo(nonce);
                 await control.WriteAsync(nonce, token);
-                await Expect(control, Proof(code, cert, nonce, 1), token);
-                await control.WriteAsync(Proof(code, cert, nonce, 2), token);
-                var ticket = RandomNumberGenerator.GetBytes(32);
-                await control.WriteAsync(ticket, token);
-                do
+                var answer = new byte[32];
+                await control.ReadExactlyAsync(answer, token);
+                bool sharing = CryptographicOperations.FixedTimeEquals(answer, Proof(code, cert, nonce, 3));
+                if (!sharing && !CryptographicOperations.FixedTimeEquals(answer, Proof(code, cert, nonce, 1)))
+                    throw new AuthenticationException("连接码不匹配，请核对被控电脑显示的连接码。");
+                await control.WriteAsync(Proof(code, cert, nonce, sharing ? (byte)4 : (byte)2), token);
+                async Task<SslStream> Join()
                 {
-                    second?.Dispose();
-                    second = await listener.AcceptTcpClientAsync(token);
-                } while (!peer.Equals(((IPEndPoint)second.Client.RemoteEndPoint!).Address));
-                video = Wrap(second);
-                await video.AuthenticateAsServerAsync(options, token);
-                await Expect(video, ticket, token);
-                await video.WriteAsync("LFC1"u8.ToArray(), token);
-                return new Link(control, video, peer);
+                    var ticket = RandomNumberGenerator.GetBytes(32);
+                    await control.WriteAsync(ticket, token);
+                    while (true)
+                    {
+                        var socket = await listener.AcceptTcpClientAsync(token);
+                        if (!peer.Equals(((IPEndPoint)socket.Client.RemoteEndPoint!).Address))
+                        { socket.Dispose(); continue; }
+                        var stream = Wrap(socket);
+                        try
+                        {
+                            await stream.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = cert }, token);
+                            await Expect(stream, ticket, token);
+                            await stream.WriteAsync("LFC1"u8.ToArray(), token);
+                            return stream;
+                        }
+                        catch { stream.Dispose(); throw; }
+                    }
+                }
+                video = await Join();
+                if (sharing) exchange = await Join();
+                return new Link(control, video, peer, exchange);
             }
             catch (Exception e) when (e is IOException or SocketException or AuthenticationException or OperationCanceledException)
             {
                 System.Diagnostics.Trace.TraceWarning("Pairing: {0}", e);
                 tcp.Dispose();
-                second?.Dispose();
+                exchange?.Dispose();
                 control?.Dispose();
                 video?.Dispose();
                 ct.ThrowIfCancellationRequested();
@@ -161,8 +180,7 @@ internal sealed class Link(SslStream control, SslStream video, IPAddress peer) :
         var token = timeout.Token;
         var tcp = new TcpClient(new IPEndPoint(lan.Address, 0));
         using var cleanup = token.Register(tcp.Dispose);
-        TcpClient? second = null;
-        SslStream? control = null, video = null;
+        SslStream? control = null, video = null, exchange = null;
         try
         {
             await tcp.ConnectAsync(peer, port, token);
@@ -172,23 +190,35 @@ internal sealed class Link(SslStream control, SslStream video, IPAddress peer) :
             var cert = control.RemoteCertificate!;
             var nonce = new byte[32];
             await control.ReadExactlyAsync(nonce, token);
-            await control.WriteAsync(Proof(code, cert, nonce, 1), token);
-            try { await Expect(control, Proof(code, cert, nonce, 2), token); }
+            bool sharing = nonce.AsSpan().StartsWith(ExchangeMarker);
+            await control.WriteAsync(Proof(code, cert, nonce, sharing ? (byte)3 : (byte)1), token);
+            try { await Expect(control, Proof(code, cert, nonce, sharing ? (byte)4 : (byte)2), token); }
             catch (IOException) { throw new AuthenticationException("配对失败，请核对连接码。"); }
-            var ticket = new byte[32];
-            await control.ReadExactlyAsync(ticket, token);
-            second = new TcpClient(new IPEndPoint(lan.Address, 0));
-            await second.ConnectAsync(peer, port, token);
-            video = Wrap(second, (_, leaf, _, _) => cert.Equals(leaf));
-            await video.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "LocalFurtherCtrl" }, token);
-            await video.WriteAsync(ticket, token);
-            await Expect(video, "LFC1"u8.ToArray(), token);
-            return new Link(control, video, peer);
+            async Task<SslStream> Join()
+            {
+                var ticket = new byte[32];
+                await control.ReadExactlyAsync(ticket, token);
+                var socket = new TcpClient(new IPEndPoint(lan.Address, 0));
+                SslStream? stream = null;
+                try
+                {
+                    await socket.ConnectAsync(peer, port, token);
+                    stream = Wrap(socket, (_, leaf, _, _) => cert.Equals(leaf));
+                    await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "LocalFurtherCtrl" }, token);
+                    await stream.WriteAsync(ticket, token);
+                    await Expect(stream, "LFC1"u8.ToArray(), token);
+                    return stream;
+                }
+                catch { stream?.Dispose(); socket.Dispose(); throw; }
+            }
+            video = await Join();
+            if (sharing) exchange = await Join();
+            return new Link(control, video, peer, exchange);
         }
         catch
         {
             tcp.Dispose();
-            second?.Dispose();
+            exchange?.Dispose();
             control?.Dispose();
             video?.Dispose();
             if (!ct.IsCancellationRequested && token.IsCancellationRequested) throw new TimeoutException("连接超时，请检查共享状态和专用网络防火墙。");

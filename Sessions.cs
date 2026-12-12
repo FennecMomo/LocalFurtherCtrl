@@ -10,7 +10,7 @@ namespace LocalFurtherCtrl;
 internal enum Op
 {
     Start = 1, Ping, Pong, Presented, Move, Down, Up, Wheel, KeyDown, KeyUp, Release,
-    UseDesktop, Relative, RelativeDown, RelativeUp, RelativeWheel, Timing, InputState
+    UseDesktop, Relative, RelativeDown, RelativeUp, RelativeWheel, Timing, InputState, PullDrop
 }
 
 internal readonly record struct MessageData(Op Op, int A = 0, int B = 0, int C = 0)
@@ -62,7 +62,7 @@ internal static class Sessions
     }
 
     public static async Task Host(Link link, CancellationToken ct, Func<Preset, IFrameSource>? create = null,
-        Action<MessageData>? handle = null, IProgress<bool>? inputState = null)
+        Action<MessageData>? handle = null, IProgress<bool>? inputState = null, SessionShare? share = null)
     {
         var first = await MessageData.Read(link.Control, ct);
         if (first.Op != Op.Start || !Enum.IsDefined((Preset)first.A)) throw new InvalidDataException("不支持的画面模式。");
@@ -78,6 +78,7 @@ internal static class Sessions
             int lastFrameUs = 0;
             MessageData timing = default;
             bool blocked = false;
+            Point? leftStart = null;
             while (true)
             {
                 var data = await MessageData.Read(link.Control, token);
@@ -100,7 +101,28 @@ internal static class Sessions
                         break;
                     default:
                         if (handle != null) { handle(data); break; }
-                        input.Apply(data);
+                        if (data.Op == Op.PullDrop)
+                        {
+                            // Keep the release ordered with preceding pointer events. Only the
+                            // host can resolve the selection, at the original left-down point.
+                            var point = leftStart is Point start ? ExplorerDrop.OnPrimary(start.X, start.Y) : default;
+                            bool explorer = share?.Files == true && leftStart != null && ExplorerDrop.IsExplorer(point);
+                            // Cancel first, even if the shell lookup later fails. Otherwise
+                            // a release at the edge of the remote screen could move a file.
+                            input.EndDrag(explorer);
+                            leftStart = null;
+                            string[] paths = explorer && input.Blocked == false ? await ExplorerDrop.Selection(point) : [];
+                            token.ThrowIfCancellationRequested();
+                            share?.SendSelection(data.C, paths);
+                        }
+                        else
+                        {
+                            input.Apply(data);
+                            if (data.Op == Op.Down && data.C == 1)
+                                leftStart = input.Blocked == false ? new Point(data.A, data.B) : null;
+                            if (data.Op == Op.Release || (data.Op is Op.Up or Op.RelativeUp && data.C == 1))
+                                leftStart = null;
+                        }
                         if (input.Blocked is bool nowBlocked && blocked != nowBlocked)
                         {
                             blocked = nowBlocked;

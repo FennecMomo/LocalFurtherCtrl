@@ -1,4 +1,4 @@
-param([switch] $NativeOnly)
+param([switch] $NativeOnly, [string] $Output = 'dist')
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -11,21 +11,24 @@ try {
     if ($LASTEXITCODE) { throw 'DXGI build failed.' }
     cl.exe /nologo /O2 /MT /W4 /EHsc /LD /std:c++17 /Foobj/native/ native/encode.cpp native/decode.cpp native/upload.cpp d3d11.lib dxgi.lib user32.lib ole32.lib mfplat.lib mfuuid.lib wmcodecdspuuid.lib strmiids.lib /link /OUT:obj/native/LfcVideo.dll /IMPLIB:obj/native/video.lib
     if ($LASTEXITCODE) { throw 'Media Foundation build failed.' }
+    cl.exe /nologo /O2 /MT /W4 /EHsc /LD /std:c++17 /Foobj/native/ native/shell.cpp user32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib /link /OUT:obj/native/LfcShell.dll /IMPLIB:obj/native/shell.lib
+    if ($LASTEXITCODE) { throw 'Explorer integration build failed.' }
     if ($NativeOnly) { return }
-    dotnet publish LocalFurtherCtrl.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:NuGetAudit=false -p:DebugType=None -o dist
+    dotnet publish LocalFurtherCtrl.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:NuGetAudit=false -p:DebugType=None -o $Output
     if ($LASTEXITCODE) { throw 'Publish failed.' }
     $packages = (Get-Content -LiteralPath obj/project.assets.json -Raw | ConvertFrom-Json).packageFolders.PSObject.Properties.Name
     foreach ($folder in $packages) {
         $notices = Join-Path $folder 'skiasharp.nativeassets.win32/3.119.0/THIRD-PARTY-NOTICES.txt'
         if (Test-Path -LiteralPath $notices) {
-            Copy-Item -LiteralPath $notices -Destination dist/SkiaSharp-NOTICES.txt
+            Copy-Item -LiteralPath $notices -Destination "$Output/SkiaSharp-NOTICES.txt"
             break
         }
     }
-    if (!(Test-Path -LiteralPath dist/SkiaSharp-NOTICES.txt)) { throw 'Missing notices.' }
-    Copy-Item -LiteralPath README.md -Destination dist/README.md
-    Compress-Archive -Path dist/LocalFurtherCtrl.exe,dist/README.md,dist/THIRD-PARTY.txt,dist/SkiaSharp-NOTICES.txt -DestinationPath dist/LocalFurtherCtrl-win-x64.zip -CompressionLevel NoCompression -Force
-    Get-ChildItem -LiteralPath dist
+    if (!(Test-Path -LiteralPath "$Output/SkiaSharp-NOTICES.txt")) { throw 'Missing notices.' }
+    Copy-Item -LiteralPath README.md -Destination "$Output/README.md"
+    $files = 'LocalFurtherCtrl.exe','README.md','THIRD-PARTY.txt','SkiaSharp-NOTICES.txt' | ForEach-Object { Join-Path $Output $_ }
+    Compress-Archive -LiteralPath $files -DestinationPath "$Output/LocalFurtherCtrl-win-x64.zip" -CompressionLevel NoCompression -Force
+    Get-ChildItem -LiteralPath $Output
 } finally {
     Pop-Location
 }

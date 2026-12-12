@@ -27,6 +27,10 @@ internal sealed class Viewer : Form, IMessageFilter
     private bool _game;
     private FormWindowState _oldState;
     private Rectangle _oldBounds;
+    private SessionShare? _share;
+    private Point? _leftStart;
+    private string _notice = "";
+    private long _noticeUntil;
 
     public Viewer(string peer, CancellationTokenSource stop)
     {
@@ -68,6 +72,7 @@ internal sealed class Viewer : Form, IMessageFilter
         _screen.MouseDown += (_, e) => { _screen.Focus(); MouseEvent(Op.Down, e); };
         _screen.MouseUp += (_, e) => MouseEvent(Op.Up, e);
         _screen.MouseWheel += (_, e) => MouseEvent(Op.Wheel, e);
+        _screen.EnableFileDrop(DragFiles, DropFiles);
         _screen.MouseCaptureChanged += (_, _) =>
         {
             if (!_screen.Capture && MouseButtons != MouseButtons.None) ReleaseKeys();
@@ -78,12 +83,14 @@ internal sealed class Viewer : Form, IMessageFilter
         _timer.Tick += (_, _) => UpdateStats();
     }
 
-    public async Task Play(Link link, Preset preset)
+    public async Task Play(Link link, Preset preset, ShareOptions options)
     {
         _game = preset.IsGame();
         _autoVideo = preset.UseVideo();
         _mouseMode.Visible = _game;
         if (_game) Text += "   ·   F10 锁定 / 释放鼠标";
+        await using var share = await SessionShare.Open(link, false, options, Notice, _stop.Token);
+        _share = share;
         Application.AddMessageFilter(this);
         _period.Start();
         _timer.Start();
@@ -114,10 +121,19 @@ internal sealed class Viewer : Form, IMessageFilter
         }
         finally
         {
+            _share = null;
             _relative.Dispose();
             Application.RemoveMessageFilter(this);
             _timer.Stop();
         }
+    }
+
+    private void Notice(string text)
+    {
+        if (IsDisposed || _stop.IsCancellationRequested) return;
+        _notice = text;
+        _noticeUntil = Environment.TickCount64 + 4000;
+        if (!_session.InputBlocked) _stats.Text = text;
     }
 
     private void UpdateStats()
@@ -136,6 +152,12 @@ internal sealed class Viewer : Form, IMessageFilter
             return;
         }
         _stats.ForeColor = Color.White;
+        if (Environment.TickCount64 < _noticeUntil)
+        {
+            _stats.Text = _notice;
+            _detail.SetToolTip(_stats, _notice);
+            return;
+        }
         var sample = _session.Timing;
         if (sample?.Frame.H264 != latest.H264 || sample?.Frame.Direct != latest.Direct) sample = null;
         var f = sample?.Frame ?? latest;
@@ -190,6 +212,7 @@ internal sealed class Viewer : Form, IMessageFilter
 
     private void ReleaseKeys()
     {
+        _leftStart = null;
         _session.Send(new(Op.Release));
         if (!_relative.Enabled) return;
         _relative.Dispose();
@@ -241,6 +264,29 @@ internal sealed class Viewer : Form, IMessageFilter
         return true;
     }
 
+    private bool CanDrop => _interactive && !_relative.Enabled && _screen.Ready && _share?.Files == true;
+
+    private static Point NormalizePoint(Point p, Rectangle rect) => new(
+        (int)Math.Clamp((p.X - rect.X) * 65535L / Math.Max(1, rect.Width - 1), 0, 65535),
+        (int)Math.Clamp((p.Y - rect.Y) * 65535L / Math.Max(1, rect.Height - 1), 0, 65535));
+
+    private void DragFiles(object? sender, DragEventArgs e)
+    {
+        e.Effect = CanDrop && (e.AllowedEffect & DragDropEffects.Copy) != 0 &&
+            _screen.ImageBounds.Contains(_screen.PointToClient(new Point(e.X, e.Y))) &&
+            e.Data?.GetDataPresent(DataFormats.FileDrop, false) == true ? DragDropEffects.Copy : DragDropEffects.None;
+    }
+
+    private void DropFiles(object? sender, DragEventArgs e)
+    {
+        DragFiles(sender, e);
+        if (e.Effect == DragDropEffects.None) return;
+        if (e.Data?.GetData(DataFormats.FileDrop, false) is not string[] { Length: > 0 } paths)
+        { e.Effect = DragDropEffects.None; return; }
+        var p = NormalizePoint(_screen.PointToClient(new Point(e.X, e.Y)), _screen.ImageBounds);
+        _share!.Push(paths, p.X, p.Y);
+    }
+
     private void MouseEvent(Op op, MouseEventArgs e)
     {
         if (!_interactive || !_screen.Ready || ActiveForm != this) return;
@@ -257,9 +303,25 @@ internal sealed class Viewer : Form, IMessageFilter
                 _session.Send(new(op switch { Op.Down => Op.RelativeDown, Op.Up => Op.RelativeUp, _ => Op.RelativeWheel }, C: value));
             return;
         }
-        int x = (int)Math.Clamp((e.X - rect.X) * 65535L / Math.Max(1, rect.Width - 1), 0, 65535);
-        int y = (int)Math.Clamp((e.Y - rect.Y) * 65535L / Math.Max(1, rect.Height - 1), 0, 65535);
-        _session.Send(new(op, x, y, value));
+        if (CanDrop)
+        {
+            if (op == Op.Down && value == 1) _leftStart = e.Location;
+            if (_leftStart != null && op == Op.Move && !rect.Contains(e.Location)) return;
+            if (op == Op.Up && value == 1 && _leftStart is Point start)
+            {
+                _leftStart = null;
+                var distance = SystemInformation.DragSize;
+                if (!_screen.ClientRectangle.Contains(e.Location) &&
+                    (Math.Abs(e.X - start.X) >= distance.Width || Math.Abs(e.Y - start.Y) >= distance.Height))
+                {
+                    int id = _share!.PreparePull(_screen.PointToScreen(e.Location));
+                    _session.Send(new(Op.PullDrop, C: id));
+                    return;
+                }
+            }
+        }
+        var p = NormalizePoint(e.Location, rect);
+        _session.Send(new(op, p.X, p.Y, value));
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
@@ -312,6 +374,17 @@ internal sealed class DesktopView : Control
         _surface.HandleCreated += (_, _) => Volatile.Write(ref _surfaceHandle, _surface.Handle);
         _surface.HandleDestroyed += (_, _) => Volatile.Write(ref _surfaceHandle, 0);
         Resize += (_, _) => { if (Ready) _surface.Bounds = ImageBounds; };
+    }
+
+    public void EnableFileDrop(DragEventHandler over, DragEventHandler drop)
+    {
+        foreach (Control target in new Control[] { this, _surface })
+        {
+            target.AllowDrop = true;
+            target.DragEnter += over;
+            target.DragOver += over;
+            target.DragDrop += drop;
+        }
     }
 
     public nint PrepareSurface(Size size)

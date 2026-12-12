@@ -42,6 +42,7 @@ internal sealed class Home : Form
     private readonly Button _refresh, _share, _connect, _restart;
     private readonly TextBox _address, _password, _code;
     private readonly Label _status, _hostHint;
+    private readonly CheckBox _clipboard, _files;
     private CancellationTokenSource? _running;
     private bool _closing;
     private readonly bool _admin = IsAdministrator();
@@ -60,7 +61,7 @@ internal sealed class Home : Form
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = Theme.Font(10);
-        ClientSize = new Size(840, 544);
+        ClientSize = new Size(840, 586);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
@@ -111,7 +112,12 @@ internal sealed class Home : Form
         _connect = Theme.Action(client, "连接并控制", 24, 270, 336, 46, Theme.Accent);
         _connect.Click += async (_, _) => await Toggle(false);
 
-        _status = Theme.TextAt(this, "", 27, 487, 788, 53, 10, false, Theme.Muted);
+        _clipboard = Theme.Place(this, new CheckBox { Checked = true, Text = "双向同步新复制的文字和图片",
+            ForeColor = Theme.Ink }, 28, 494, 275, 32);
+        _files = Theme.Place(this, new CheckBox { Checked = true, Text = "允许双向拖放文件和文件夹",
+            ForeColor = Theme.Ink }, 312, 494, 260, 32);
+        Theme.TextAt(this, "双方均勾选才生效，断开即停止。", 575, 494, 242, 32, 9, false, Theme.Muted);
+        _status = Theme.TextAt(this, "", 27, 528, 788, 53, 10, false, Theme.Muted);
         SetBusy(null);
         Shown += (_, _) => RefreshNetworks();
         ResumeLayout(true);
@@ -151,6 +157,7 @@ internal sealed class Home : Form
 
     private void SetBusy(bool? host)
     {
+        _clipboard.Enabled = _files.Enabled = host == null;
         _net.Enabled = _refresh.Enabled = _address.Enabled = _password.Enabled = _preset.Enabled = host == null;
         bool offerRestart = !_admin && host == null;
         _restart.Visible = offerRestart;
@@ -203,6 +210,8 @@ internal sealed class Home : Form
         if (_net.SelectedItem is not Lan lan) { Status("请先选择本机网卡。", true); return; }
 
         using var cancel = _running = new CancellationTokenSource();
+        var options = (_clipboard.Checked ? ShareOptions.Clipboard : ShareOptions.None)
+            | (_files.Checked ? ShareOptions.Files : ShareOptions.None);
         SetBusy(host);
         try
         {
@@ -214,14 +223,14 @@ internal sealed class Home : Form
                 using var link = await Link.Listen(lan, code, s => Status(s), cancel.Token);
                 _code.Text = link.Peer.ToString();
                 _hostHint.Text = $"{link.Peer} 正在控制本机。\r\n点击下方按钮可随时断开。";
-                Status("正在共享主屏和键鼠。关闭此窗口也会断开连接。");
+                await using var share = await SessionShare.Open(link, true, options, s => Status(s), cancel.Token);
                 var inputState = new Progress<bool>(blocked =>
                 {
                     if (_running != cancel) return;
                     if (blocked) Status("Windows 未接收远程键鼠输入，请检查当前窗口与被控端的权限等级。", true);
                     else Status("正在共享主屏和键鼠。关闭此窗口也会断开连接。");
                 });
-                await Sessions.Host(link, cancel.Token, inputState: inputState);
+                await Sessions.Host(link, cancel.Token, inputState: inputState, share: share);
             }
             else
             {
@@ -233,7 +242,7 @@ internal sealed class Home : Form
                 using var viewer = new Viewer(link.Peer.ToString(), cancel);
                 Hide();
                 viewer.Show();
-                await viewer.Play(link, (Preset)_preset.SelectedIndex);
+                await viewer.Play(link, (Preset)_preset.SelectedIndex, options);
             }
         }
         catch (Exception) when (cancel.IsCancellationRequested) { Status("已断开，共享已关闭。"); }

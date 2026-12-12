@@ -98,6 +98,18 @@ internal sealed class RemoteInput(bool game) : IDisposable
         }
     }
 
+    public void EndDrag(bool cancelExplorerDrag)
+    {
+        _accepted = null;
+        if (!_buttons.Contains(1)) return;
+        if (cancelExplorerDrag)
+        {
+            // Cancel Explorer's local move before releasing the captured button.
+            if (Key((int)Keys.Escape, 1, true)) Key((int)Keys.Escape, 1, false);
+        }
+        if (Button(1, false)) _buttons.Remove(1);
+    }
+
     private void Release()
     {
         foreach (var (id, scan) in _keys.ToArray())
