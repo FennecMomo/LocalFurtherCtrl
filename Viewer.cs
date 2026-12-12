@@ -18,7 +18,8 @@ internal sealed class Viewer : Form, IMessageFilter
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
     private readonly ToolTip _detail = new();
     private readonly Stopwatch _period = new();
-    private FrameInfo _lastFrame;
+    private FrameInfo? _lastFrame;
+    private bool _autoVideo;
     private int _updates;
     private long _bytes;
     private bool _interactive = true;
@@ -80,6 +81,7 @@ internal sealed class Viewer : Form, IMessageFilter
     public async Task Play(Link link, Preset preset)
     {
         _game = preset.IsGame();
+        _autoVideo = preset.UseVideo();
         _mouseMode.Visible = _game;
         if (_game) Text += "   ·   F10 锁定 / 释放鼠标";
         Application.AddMessageFilter(this);
@@ -88,19 +90,26 @@ internal sealed class Viewer : Form, IMessageFilter
         _screen.Focus();
         try
         {
-            await _session.Run(link, preset, (bitmap, frame) =>
+            await _session.Run(link, preset, size =>
             {
                 _stop.Token.ThrowIfCancellationRequested();
-                // Complete the handoff before letting the decoder change its canvas.
+                nint handle = _screen.SurfaceHandle;
+                if (handle != 0) return handle;
+                return (nint)Invoke(() => _screen.PrepareSurface(size));
+            }, bitmap =>
+            {
+                _stop.Token.ThrowIfCancellationRequested();
+                // Only the GDI compatibility path has to wait for WinForms painting.
                 Invoke(() =>
                 {
                     if (IsDisposed || _stop.IsCancellationRequested) return;
                     _screen.Present(bitmap);
-                    _lastFrame = frame;
-                    _updates++;
-                    _bytes += frame.Bytes;
                 });
-                return Task.CompletedTask;
+            }, frame =>
+            {
+                Volatile.Write(ref _lastFrame, frame);
+                Interlocked.Increment(ref _updates);
+                Interlocked.Add(ref _bytes, frame.Bytes);
             }, _stop.Token);
         }
         finally
@@ -113,19 +122,28 @@ internal sealed class Viewer : Form, IMessageFilter
 
     private void UpdateStats()
     {
-        if (_lastFrame.Width == 0) return;
+        var latest = Volatile.Read(ref _lastFrame);
+        if (latest == null) return;
         double seconds = _period.Elapsed.TotalSeconds;
         _period.Restart();
-        var f = _lastFrame;
+        int updates = Interlocked.Exchange(ref _updates, 0);
+        long bytes = Interlocked.Exchange(ref _bytes, 0);
+        var sample = _session.Timing;
+        if (sample?.Frame.H264 != latest.H264 || sample?.Frame.Direct != latest.Direct) sample = null;
+        var f = sample?.Frame ?? latest;
         var ping = _session.RoundTrip;
         string rtt = ping >= 0 ? $"{ping:F1} ms" : "…";
-        string rate = _updates == 0 ? "静止" : $"{_updates / seconds:F0} 帧/秒";
-        string ack = _session.FrameRoundTrip > 0 ? $"{_session.FrameRoundTrip:F1} ms" : "…";
-        string mode = f.H264 ? "H.264 硬件" : _game ? "已回退 JPEG" : "桌面 JPEG";
-        _stats.Text = $"{mode}    {rate}    往返 {rtt}    画面回执 {ack}    主机 {f.HostMs:F1} ms    解码 {f.DecodeMs:F1} ms    {_bytes * 8e-6 / seconds:F1} Mbps    {(f.Dxgi ? "DXGI" : "GDI")}  {f.Width}×{f.Height}";
-        _detail.SetToolTip(_stats, _stats.Text + "\r\n画面回执为上次采集开始至绘制确认返回的耗时，含回程，不含显示器响应。");
-        _updates = 0;
-        _bytes = 0;
+        string rate = updates == 0 ? "无更新" : $"{updates / seconds:F0} 帧/秒";
+        double receipt = sample?.AckMs ?? _session.FrameRoundTrip;
+        string ack = receipt > 0 ? $"{receipt:F1}" : "…";
+        string mode = f.H264 ? "H.264" : _autoVideo ? "回退 JPEG" : "桌面 JPEG";
+        double mbps = bytes * 8e-6 / seconds;
+        string traffic = mbps < 0.1 ? $"{mbps * 1000:F1} kbps" : $"{mbps:F1} Mbps";
+        string write = sample == null ? "…" : $"{sample.WriteMs:F1}";
+        _stats.Text = $"{mode} / {(f.Direct ? "GPU" : "GDI")}   {rate}   往返 {rtt}   回执 {ack} ms   主机 {f.HostMs:F1}   写 {write}   收 {f.ReceiveMs:F1}   解 {f.DecodeMs:F1}   绘 {f.PresentMs:F1} ms   {traffic}   {f.Width}×{f.Height}";
+        string detail = sample == null ? "等待匹配回执，暂显最近一帧" : $"已确认的第 {sample.Id} 帧";
+        _detail.SetToolTip(_stats, _stats.Text + $"\r\n{detail}，{(f.Dxgi ? "DXGI" : "GDI")} 采集，{f.Bytes / 1024d:F1} KiB。" +
+            "\r\n主机含取帧等待。写与收为两端读写耗时，可能重叠。绘为提交显示耗时，不含屏幕响应。");
     }
 
     private void ToggleInput()
@@ -252,22 +270,57 @@ internal sealed class Viewer : Form, IMessageFilter
 
 internal sealed class DesktopView : Control
 {
+    // Keep mouse hit testing, letterbox bars and control focus on the parent.
+    // DXGI owns the child surface, which must not be repainted through GDI.
+    private sealed class Surface : Control
+    {
+        public Surface()
+        {
+            SetStyle(ControlStyles.Selectable, false);
+            SetStyle(ControlStyles.Opaque | ControlStyles.UserPaint, true);
+            TabStop = false;
+            Visible = false;
+        }
+        protected override void OnPaint(PaintEventArgs e) { }
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x84) { m.Result = -1; return; } // HTTRANSPARENT
+            base.WndProc(ref m);
+        }
+    }
+
+    private readonly Surface _surface = new();
+    private Size _sourceSize;
+    private nint _surfaceHandle;
+    public nint SurfaceHandle => Volatile.Read(ref _surfaceHandle);
     private SKBitmap? _pixels;
     private Bitmap? _image;
-    public bool Ready => _image != null;
+    public bool Ready => !_sourceSize.IsEmpty;
 
     public DesktopView()
     {
         SetStyle(ControlStyles.Opaque | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        Controls.Add(_surface);
+        _surface.HandleCreated += (_, _) => Volatile.Write(ref _surfaceHandle, _surface.Handle);
+        _surface.HandleDestroyed += (_, _) => Volatile.Write(ref _surfaceHandle, 0);
+        Resize += (_, _) => { if (Ready) _surface.Bounds = ImageBounds; };
+    }
+
+    public nint PrepareSurface(Size size)
+    {
+        _sourceSize = size;
+        _surface.Bounds = ImageBounds;
+        _surface.Show();
+        return _surface.Handle;
     }
 
     public Rectangle ImageBounds
     {
         get
         {
-            if (_image == null) return Rectangle.Empty;
-            double scale = Math.Min((double)Width / _image.Width, (double)Height / _image.Height);
-            int w = (int)Math.Round(_image.Width * scale), h = (int)Math.Round(_image.Height * scale);
+            if (!Ready) return Rectangle.Empty;
+            double scale = Math.Min((double)Width / _sourceSize.Width, (double)Height / _sourceSize.Height);
+            int w = (int)Math.Round(_sourceSize.Width * scale), h = (int)Math.Round(_sourceSize.Height * scale);
             return new((Width - w) / 2, (Height - h) / 2, w, h);
         }
     }
@@ -276,6 +329,8 @@ internal sealed class DesktopView : Control
     {
         if (_image == null)
         {
+            _surface.Hide();
+            _sourceSize = new Size(image.Width, image.Height);
             _pixels = Frames.Allocate(image.Width, image.Height);
             _image = new Bitmap(image.Width, image.Height, _pixels.RowBytes, PixelFormat.Format32bppRgb, _pixels.GetPixels());
         }
@@ -287,7 +342,7 @@ internal sealed class DesktopView : Control
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
-        if (_image == null) { g.Clear(Theme.Ink); return; }
+        if (_image == null) { g.Clear(Ready ? Color.Black : Theme.Ink); return; }
         var rect = ImageBounds;
         using (var bars = new Region(ClientRectangle))
         {

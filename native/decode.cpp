@@ -1,8 +1,9 @@
-#include "video_common.h"
+#include "present.h"
 
 namespace video {
 struct Decoder : Codec {
     ComPtr<ID3D11Texture2D> bgra, staging;
+    Presenter view;
     ~Decoder() { stop(); }
 
     void setOutput() {
@@ -30,7 +31,6 @@ struct Decoder : Codec {
         gpu.attach(device.Get(), context.Get());
         convert.open(gpu, w, h, w, h, fps, false);
         bgra = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET);
-        staging = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
         check(CoCreateInstance(CLSID_CMSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&transform)));
         configure();
         auto input = type(MFVideoFormat_H264);
@@ -39,8 +39,8 @@ struct Decoder : Codec {
         begin();
     }
 
-    void decode(const BYTE* payload, UINT length, BYTE* pixels, UINT stride) {
-        if (!length || stride < width * 4) throw E_INVALIDARG;
+    void decode(const BYTE* payload, UINT length) {
+        if (!length) throw E_INVALIDARG;
         ComPtr<IMFMediaBuffer> data;
         check(MFCreateMemoryBuffer(length, &data));
         BYTE* dst = nullptr;
@@ -67,14 +67,20 @@ struct Decoder : Codec {
         check(surface->GetResource(IID_PPV_ARGS(&image)));
         check(surface->GetSubresourceIndex(&slice));
         convert.convert(image.Get(), slice, bgra.Get());
+    }
 
-        // Keep a CPU-visible canvas for the existing WinForms presenter.
+    bool present(HWND window, BYTE* pixels, UINT stride) {
+        if (view.show(gpu.device.Get(), gpu.context.Get(), window, width, height, bgra.Get())) return true;
+        if (!pixels || stride < width * 4) throw E_INVALIDARG;
+        // Read back only if DXGI presentation was unavailable.
+        if (!staging) staging = gpu.texture(width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
         gpu.context->CopyResource(staging.Get(), bgra.Get());
         D3D11_MAPPED_SUBRESOURCE map{};
         check(gpu.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map));
         for (UINT y = 0; y < height; ++y)
             memcpy(pixels + stride * y, static_cast<BYTE*>(map.pData) + map.RowPitch * y, width * 4);
         gpu.context->Unmap(staging.Get(), 0);
+        return false;
     }
 };
 }
@@ -90,12 +96,18 @@ extern "C" __declspec(dllexport) HRESULT StartDecoder(UINT width, UINT height, U
       catch (...) { return E_FAIL; }
 }
 
-extern "C" __declspec(dllexport) HRESULT DecodeFrame(Decoder* d, const BYTE* data, UINT length, BYTE* pixels, UINT stride) {
+extern "C" __declspec(dllexport) HRESULT DecodeVideo(Decoder* d, const BYTE* data, UINT length) {
     try {
-        d->decode(data, length, pixels, stride);
+        d->decode(data, length);
         return S_OK;
     } catch (HRESULT hr) { return hr; }
       catch (...) { return E_FAIL; }
+}
+
+extern "C" __declspec(dllexport) HRESULT PresentVideo(Decoder* d, HWND window, BYTE* pixels, UINT stride) {
+    try { return d->present(window, pixels, stride) ? S_OK : S_FALSE; }
+    catch (HRESULT hr) { return hr; }
+    catch (...) { return E_FAIL; }
 }
 
 extern "C" __declspec(dllexport) void CloseDecoder(Decoder* d) { delete d; }

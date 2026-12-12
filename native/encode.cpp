@@ -44,7 +44,7 @@ struct Encoder : Codec {
         check(transform.As(&events));
     }
 
-    void open(UINT w, UINT h, UINT rate) {
+    void open(UINT w, UINT h, UINT rate, UINT bitrate) {
         setup(w, h, rate);
         UINT sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
         desktop.reset(FindPrimary(sw, sh, true));
@@ -62,7 +62,7 @@ struct Encoder : Codec {
         set(CODECAPI_AVEncMPVGOPSize, rate);
         auto output = type(MFVideoFormat_H264);
         check(output->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main));
-        check(output->SetUINT32(MF_MT_AVG_BITRATE, rate == 60 ? 20000000 : 32000000));
+        check(output->SetUINT32(MF_MT_AVG_BITRATE, bitrate));
         check(transform->SetOutputType(0, output.Get(), 0));
         auto nv12 = type(MFVideoFormat_NV12);
         check(transform->SetInputType(0, nv12.Get(), 0));
@@ -133,10 +133,10 @@ struct Encoder : Codec {
 
 using video::Encoder;
 
-extern "C" __declspec(dllexport) HRESULT StartEncoder(UINT width, UINT height, UINT fps, Encoder** instance) {
+extern "C" __declspec(dllexport) HRESULT OpenVideoEncoder(UINT width, UINT height, UINT fps, UINT bitrate, Encoder** instance) {
     try {
         auto encoder = std::make_unique<Encoder>();
-        encoder->open(width, height, fps);
+        encoder->open(width, height, fps, bitrate);
         *instance = encoder.release();
         return S_OK;
     } catch (HRESULT hr) { return hr; }

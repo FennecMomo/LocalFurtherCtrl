@@ -6,6 +6,7 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <memory>
+#include <chrono>
 using Microsoft::WRL::ComPtr;
 
 // The caller owns the BGRA destination. A timeout is not a new desktop image.
@@ -44,19 +45,28 @@ struct Desktop {
 
     template<typename F>
     int acquire(UINT timeout, F consume) {
-        DXGI_OUTDUPL_FRAME_INFO info{};
-        ComPtr<IDXGIResource> resource;
-        HRESULT hr = output->AcquireNextFrame(timeout, &info, &resource);
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0;
-        if (FAILED(hr)) return -1;
-        struct Release {
-            IDXGIOutputDuplication* owner;
-            ~Release() { owner->ReleaseFrame(); }
-        } release{output.Get()};
-        if (info.LastPresentTime.QuadPart == 0) return 0; // pointer-only change
-        ComPtr<ID3D11Texture2D> frame;
-        if (FAILED(resource.As(&frame))) return -1;
-        return consume(frame.Get());
+        using namespace std::chrono;
+        const auto deadline = steady_clock::now() + milliseconds(timeout);
+        for (;;) {
+            DXGI_OUTDUPL_FRAME_INFO info{};
+            ComPtr<IDXGIResource> resource;
+            HRESULT hr = output->AcquireNextFrame(timeout, &info, &resource);
+            if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0;
+            if (FAILED(hr)) return -1;
+            struct Release {
+                IDXGIOutputDuplication* owner;
+                ~Release() { owner->ReleaseFrame(); }
+            } release{output.Get()};
+            if (info.LastPresentTime.QuadPart != 0) {
+                ComPtr<ID3D11Texture2D> frame;
+                if (FAILED(resource.As(&frame))) return -1;
+                return consume(frame.Get());
+            }
+            // A pointer-only notification should not consume the whole capture slot.
+            const auto remaining = ceil<milliseconds>(deadline - steady_clock::now()).count();
+            if (remaining <= 0) return 0;
+            timeout = UINT(remaining);
+        }
     }
 
     int read(BYTE* target, UINT stride, UINT timeout) {

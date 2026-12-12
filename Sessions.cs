@@ -10,7 +10,7 @@ namespace LocalFurtherCtrl;
 internal enum Op
 {
     Start = 1, Ping, Pong, Presented, Move, Down, Up, Wheel, KeyDown, KeyUp, Release,
-    UseDesktop, Relative, RelativeDown, RelativeUp, RelativeWheel
+    UseDesktop, Relative, RelativeDown, RelativeUp, RelativeWheel, Timing
 }
 
 internal readonly record struct MessageData(Op Op, int A = 0, int B = 0, int C = 0)
@@ -42,6 +42,12 @@ internal readonly record struct MessageData(Op Op, int A = 0, int B = 0, int C =
 
 internal static class Sessions
 {
+    private sealed class Sent(long start)
+    {
+        public readonly long Start = start;
+        public int WriteUs;
+    }
+
     public static async Task Run(Link link, CancellationToken ct, params Func<CancellationToken, Task>[] loops)
     {
         using var session = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -62,12 +68,15 @@ internal static class Sessions
         if (first.Op != Op.Start || !Enum.IsDefined((Preset)first.A)) throw new InvalidDataException("不支持的画面模式。");
         var preset = (Preset)first.A;
         using var input = new RemoteInput(preset.IsGame());
-        using var window = new SemaphoreSlim(2, 2);
-        var outstanding = new ConcurrentQueue<long>();
+        bool extended = first.B == GameVideo.Capabilities;
+        int capacity = preset == Preset.Game120 ? 3 : 2;
+        using var window = new SemaphoreSlim(capacity, capacity);
+        var outstanding = new ConcurrentQueue<Sent>();
         bool useDesktop = false;
         await Run(link, ct, async token =>
         {
             int lastFrameUs = 0;
+            MessageData timing = default;
             while (true)
             {
                 var data = await MessageData.Read(link.Control, token);
@@ -75,13 +84,18 @@ internal static class Sessions
                 {
                     case Op.Presented:
                     case Op.UseDesktop:
-                        if (!outstanding.TryDequeue(out var start)) throw new InvalidDataException("画面回执异常。");
+                        if (!outstanding.TryDequeue(out var sent)) throw new InvalidDataException("画面回执异常。");
                         if (data.Op == Op.UseDesktop) Volatile.Write(ref useDesktop, true);
-                        else lastFrameUs = (int)Math.Min(int.MaxValue, Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+                        else
+                        {
+                            lastFrameUs = (int)Math.Min(int.MaxValue, Stopwatch.GetElapsedTime(sent.Start).TotalMicroseconds);
+                            timing = new(Op.Timing, data.A, lastFrameUs, Volatile.Read(ref sent.WriteUs));
+                        }
                         window.Release();
                         break;
                     case Op.Ping:
                         await (data with { Op = Op.Pong, C = lastFrameUs }).Write(link.Control, token);
+                        if (extended && timing.Op == Op.Timing) await timing.Write(link.Control, token);
                         break;
                     default:
                         (handle ?? input.Apply)(data);
@@ -90,7 +104,7 @@ internal static class Sessions
             }
         }, async token =>
         {
-            using var sender = new VideoSender(preset, create);
+            using var sender = new VideoSender(preset, create, extended);
             using var clock = new FrameClock();
             while (true)
             {
@@ -100,8 +114,11 @@ internal static class Sessions
                 long start = Stopwatch.GetTimestamp();
                 var packet = sender.Next(start, Volatile.Read(ref useDesktop));
                 if (packet.IsEmpty) { window.Release(); continue; }
-                outstanding.Enqueue(start);
+                var sent = new Sent(start);
+                outstanding.Enqueue(sent);
+                long write = Stopwatch.GetTimestamp();
                 await link.Video.WriteAsync(packet, token);
+                Volatile.Write(ref sent.WriteUs, (int)Math.Min(int.MaxValue, Stopwatch.GetElapsedTime(write).TotalMicroseconds));
             }
         });
     }
@@ -118,19 +135,25 @@ internal sealed class FrameClock : IDisposable
     private static extern uint WaitOne(SafeWaitHandle handle, uint ms);
 
     private readonly SafeWaitHandle _timer = Create(0, 0, 2, 0x1F0003);
-    private long _last;
+    private long _next;
     public void Wait(int fps)
     {
-        long due = Stopwatch.GetElapsedTime(_last).Ticks - TimeSpan.TicksPerSecond / fps;
+        long interval = Stopwatch.Frequency / fps;
+        long now = Stopwatch.GetTimestamp();
+        if (now - _next >= interval) _next = now;
+        long due = Stopwatch.GetElapsedTime(_next, now).Ticks;
         if (due < 0)
         {
             if (!_timer.IsInvalid && Set(_timer, ref due, 0, 0, 0, false)) WaitOne(_timer, 30);
             else Thread.Sleep(TimeSpan.FromTicks(-due));
         }
-        _last = Stopwatch.GetTimestamp();
+        // Carry sub-frame timer jitter forward rather than slowing down on every oversleep.
+        _next += interval;
     }
     public void Dispose() => _timer.Dispose();
 }
+
+internal sealed record FrameTiming(int Id, FrameInfo Frame, double AckMs = 0, double WriteMs = 0);
 
 internal sealed class ViewerSession
 {
@@ -140,6 +163,9 @@ internal sealed class ViewerSession
     private Item? _lastMove;
     private double _roundTrip = -1;
     private int _frameUs;
+    private readonly FrameTiming?[] _recent = new FrameTiming?[256];
+    private FrameTiming? _timing;
+    public FrameTiming? Timing => Volatile.Read(ref _timing);
     public double RoundTrip => Volatile.Read(ref _roundTrip);
     public double FrameRoundTrip => Volatile.Read(ref _frameUs) / 1000d;
 
@@ -162,9 +188,10 @@ internal sealed class ViewerSession
         }
     }
 
-    public async Task Run(Link link, Preset preset, Func<SKBitmap, FrameInfo, Task> present, CancellationToken ct)
+    public async Task Run(Link link, Preset preset, Func<Size, nint> surface,
+        Action<SKBitmap> presentCpu, Action<FrameInfo> received, CancellationToken ct)
     {
-        await new MessageData(Op.Start, (int)preset).Write(link.Control, ct);
+        await new MessageData(Op.Start, (int)preset, GameVideo.Capabilities).Write(link.Control, ct);
         await Sessions.Run(link, ct, async token =>
         {
             await foreach (var item in _queue.Reader.ReadAllAsync(token))
@@ -190,6 +217,13 @@ internal sealed class ViewerSession
             while (true)
             {
                 var data = await MessageData.Read(link.Control, token);
+                if (data.Op == Op.Timing)
+                {
+                    var entry = Volatile.Read(ref _recent[data.A & 255]);
+                    if (entry?.Id == data.A)
+                        Volatile.Write(ref _timing, entry with { AckMs = data.B / 1000d, WriteMs = data.C / 1000d });
+                    continue;
+                }
                 if (data.Op != Op.Pong) continue;
                 long sent = (long)data.B << 32 | (uint)data.A;
                 Volatile.Write(ref _roundTrip, Stopwatch.GetElapsedTime(sent).TotalMilliseconds);
@@ -197,13 +231,22 @@ internal sealed class ViewerSession
             }
         }, async token =>
         {
-            using var decoder = new FrameDecoder(preset);
+            using var decoder = new FrameDecoder(preset, surface);
+            int id = 0;
             while (true)
             {
                 var frame = await decoder.Read(link.Video, token);
                 if (frame == null) { Send(new(Op.UseDesktop)); continue; }
-                await present(decoder.Canvas, frame.Value);
-                Send(new(Op.Presented));
+                if (!frame.Direct)
+                {
+                    long drawing = Stopwatch.GetTimestamp();
+                    presentCpu(decoder.Canvas);
+                    frame = frame with { PresentMs = frame.PresentMs + Stopwatch.GetElapsedTime(drawing).TotalMilliseconds };
+                }
+                received(frame);
+                ++id;
+                Volatile.Write(ref _recent[id & 255], new FrameTiming(id, frame));
+                Send(new(Op.Presented, id));
             }
         });
     }

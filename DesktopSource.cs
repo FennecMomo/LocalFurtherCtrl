@@ -34,7 +34,7 @@ internal sealed class DesktopSource : IFrameSource
         int Scale(int size)
         {
             int n = Math.Max(1, (int)Math.Round(size * ratio));
-            return preset.IsGame() ? Math.Max(2, n & ~1) : n;
+            return preset.UseVideo() ? Math.Max(2, n & ~1) : n;
         }
         return new Size(Scale(input.Width), Scale(input.Height));
     }

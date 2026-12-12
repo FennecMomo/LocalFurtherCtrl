@@ -7,20 +7,28 @@ namespace LocalFurtherCtrl;
 internal static class GameVideo
 {
     public const int Limit = 4 * 1024 * 1024;
+    public const int Capabilities = 1; // desktop H.264 and paired frame timings
     public static bool IsGame(this Preset mode) => mode is Preset.Game60 or Preset.Game120;
+    public static bool UseVideo(this Preset mode) => mode != Preset.Detail;
     public static int Rate(this Preset mode) => mode == Preset.Game120 ? 120 : 60;
+    public static int Bitrate(this Preset mode) => mode switch
+    {
+        Preset.Fast => 6_000_000, Preset.Balanced => 12_000_000,
+        Preset.Game60 => 20_000_000, _ => 32_000_000
+    };
 
-    [DllImport("LfcVideo")] public static extern int StartEncoder(int width, int height, int fps, out nint instance);
+    [DllImport("LfcVideo")] public static extern int OpenVideoEncoder(int width, int height, int fps, int bitrate, out nint instance);
     [DllImport("LfcVideo")] public static extern unsafe int EncodeDesktop(nint instance, byte* data, int capacity, out int length);
     [DllImport("LfcVideo")] public static extern void CloseEncoder(nint instance);
     [DllImport("LfcVideo")] public static extern int StartDecoder(int width, int height, int fps, out nint instance);
-    [DllImport("LfcVideo")] public static extern int DecodeFrame(nint instance, byte[] data, int length, nint pixels, int stride);
+    [DllImport("LfcVideo")] public static extern int DecodeVideo(nint instance, byte[] data, int length);
+    [DllImport("LfcVideo")] public static extern int PresentVideo(nint instance, nint window, nint pixels, int stride);
     [DllImport("LfcVideo")] public static extern void CloseDecoder(nint instance);
 
     public static bool Missing(Exception e) => e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException;
 }
 
-// A game session may switch once from H.264 to a complete JPEG desktop frame.
+// A session may switch once from H.264 to a complete JPEG desktop frame.
 // The dimensions stay fixed and the next JPEG is always a full refresh.
 internal sealed class VideoSender : IDisposable
 {
@@ -32,16 +40,16 @@ internal sealed class VideoSender : IDisposable
 
     public int Rate => _encoder == 0 ? 60 : _mode.Rate();
 
-    public VideoSender(Preset mode, Func<Preset, IFrameSource>? create)
+    public VideoSender(Preset mode, Func<Preset, IFrameSource>? create, bool desktopVideo)
     {
         _mode = mode;
         _jpeg = new FrameEncoder(mode.IsGame() ? Preset.Balanced : mode);
         if (create != null) { _source = create(mode); return; }
-        if (!mode.IsGame()) return;
+        if (!mode.UseVideo() || (!mode.IsGame() && !desktopVideo)) return;
         var target = DesktopSource.Target(mode, DesktopSource.Primary);
         try
         {
-            int hr = GameVideo.StartEncoder(target.Width, target.Height, mode.Rate(), out _encoder);
+            int hr = GameVideo.OpenVideoEncoder(target.Width, target.Height, mode.Rate(), mode.Bitrate(), out _encoder);
             if (hr < 0) { Trace.TraceWarning("StartEncoder: {0:X8}", hr); return; }
             _packet = new byte[Frames.Header + GameVideo.Limit];
             BitConverter.TryWriteBytes(_packet.AsSpan(4), target.Width);
@@ -98,7 +106,7 @@ internal sealed class GameDecoder(int fps) : IDisposable
         try
         {
             int hr = _decoder == 0 ? GameVideo.StartDecoder(canvas.Width, canvas.Height, fps, out _decoder) : 0;
-            if (hr >= 0) hr = GameVideo.DecodeFrame(_decoder, data, length, canvas.GetPixels(), canvas.RowBytes);
+            if (hr >= 0) hr = GameVideo.DecodeVideo(_decoder, data, length);
             if (hr >= 0) return true;
             Trace.TraceWarning("Game decoder: {0:X8}", hr);
         }
@@ -106,6 +114,13 @@ internal sealed class GameDecoder(int fps) : IDisposable
         _failed = true;
         Dispose();
         return false;
+    }
+
+    public int Present(nint window, SKBitmap bitmap)
+    {
+        int hr = GameVideo.PresentVideo(_decoder, window, bitmap.GetPixels(), bitmap.RowBytes);
+        if (hr < 0) { _failed = true; Dispose(); }
+        return hr;
     }
 
     public void Dispose()

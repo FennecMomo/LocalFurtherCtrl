@@ -19,7 +19,7 @@ inline void verify(HRESULT result, const char* file, int line) {
 }
 #define check(expr) verify((expr), __FILE__, __LINE__)
 
-// Media Foundation is optional. This DLL is loaded only for the two game modes.
+// Only the H.264 paths initialize Media Foundation.
 struct Media {
     Media() { check(MFStartup(MF_VERSION, MFSTARTUP_LITE)); }
     ~Media() { MFShutdown(); }
