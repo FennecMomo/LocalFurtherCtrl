@@ -10,7 +10,8 @@ namespace LocalFurtherCtrl;
 internal enum Op
 {
     Start = 1, Ping, Pong, Presented, Move, Down, Up, Wheel, KeyDown, KeyUp, Release,
-    UseDesktop, Relative, RelativeDown, RelativeUp, RelativeWheel, Timing, InputState, PullDrop
+    UseDesktop, Relative, RelativeDown, RelativeUp, RelativeWheel, Timing, InputState, PullDrop,
+    DesktopPaused
 }
 
 internal readonly record struct MessageData(Op Op, int A = 0, int B = 0, int C = 0)
@@ -42,9 +43,10 @@ internal readonly record struct MessageData(Op Op, int A = 0, int B = 0, int C =
 
 internal static class Sessions
 {
-    private sealed class Sent(long start)
+    private sealed class Sent(long start, int generation)
     {
         public readonly long Start = start;
+        public readonly int Generation = generation;
         public int WriteUs;
     }
 
@@ -73,33 +75,67 @@ internal static class Sessions
         using var window = new SemaphoreSlim(capacity, capacity);
         var outstanding = new ConcurrentQueue<Sent>();
         bool useDesktop = false;
+        int generation = 0;
         await Run(link, ct, async token =>
         {
             int lastFrameUs = 0;
             MessageData timing = default;
-            bool blocked = false;
+            bool blocked = false, paused = false;
+            int displayed = 0;
             Point? leftStart = null;
             while (true)
             {
                 var data = await MessageData.Read(link.Control, token);
+                int previous = displayed;
+                bool receipt = data.Op is Op.Presented or Op.UseDesktop;
+                if (receipt)
+                {
+                    if (!outstanding.TryDequeue(out var sent)) throw new InvalidDataException("画面回执异常。");
+                    if (data.Op == Op.UseDesktop) Volatile.Write(ref useDesktop, true);
+                    else
+                    {
+                        displayed = sent.Generation;
+                        lastFrameUs = (int)Math.Min(int.MaxValue, Stopwatch.GetElapsedTime(sent.Start).TotalMicroseconds);
+                        timing = new(Op.Timing, data.A, lastFrameUs, Volatile.Read(ref sent.WriteUs));
+                    }
+                    window.Release();
+                }
+                // Only this loop writes control messages. Pings continue while
+                // video is suspended, and old frame receipts cannot resume input.
+                // Input can notice a short desktop switch before the capture
+                // thread does. In that case it must also request a fresh frame.
+                if (!DesktopSource.Active)
+                    Interlocked.CompareExchange(ref generation, displayed + 1, displayed);
+                bool waiting = displayed != Volatile.Read(ref generation);
+                if (previous != displayed && !waiting)
+                {
+                    leftStart = null;
+                    input.Apply(new(Op.Release));
+                }
+                if (waiting != paused)
+                {
+                    paused = waiting;
+                    if (blocked)
+                    {
+                        blocked = false;
+                        inputState?.Report(false);
+                        if (first.C == 1) await new MessageData(Op.InputState).Write(link.Control, token);
+                    }
+                    await new MessageData(Op.DesktopPaused, paused ? 1 : 0).Write(link.Control, token);
+                }
+                if (receipt) continue;
                 switch (data.Op)
                 {
-                    case Op.Presented:
-                    case Op.UseDesktop:
-                        if (!outstanding.TryDequeue(out var sent)) throw new InvalidDataException("画面回执异常。");
-                        if (data.Op == Op.UseDesktop) Volatile.Write(ref useDesktop, true);
-                        else
-                        {
-                            lastFrameUs = (int)Math.Min(int.MaxValue, Stopwatch.GetElapsedTime(sent.Start).TotalMicroseconds);
-                            timing = new(Op.Timing, data.A, lastFrameUs, Volatile.Read(ref sent.WriteUs));
-                        }
-                        window.Release();
-                        break;
                     case Op.Ping:
                         await (data with { Op = Op.Pong, C = lastFrameUs }).Write(link.Control, token);
                         if (extended && timing.Op == Op.Timing) await timing.Write(link.Control, token);
                         break;
                     default:
+                        if (paused)
+                        {
+                            if (data.Op == Op.PullDrop) share?.SendSelection(data.C, []);
+                            break;
+                        }
                         if (handle != null) { handle(data); break; }
                         if (data.Op == Op.PullDrop)
                         {
@@ -137,15 +173,29 @@ internal static class Sessions
         {
             using var sender = new VideoSender(preset, create, extended);
             using var clock = new FrameClock();
+            int capturing = 0;
             while (true)
             {
                 await window.WaitAsync(token);
                 clock.Wait(sender.Rate);
                 token.ThrowIfCancellationRequested();
+                int requested = Volatile.Read(ref generation);
+                if (capturing != requested)
+                {
+                    sender.Suspend();
+                    capturing = requested;
+                }
                 long start = Stopwatch.GetTimestamp();
-                var packet = sender.Next(start, Volatile.Read(ref useDesktop));
+                if (!sender.TryNext(start, Volatile.Read(ref useDesktop), out var packet))
+                {
+                    capturing = Interlocked.Increment(ref generation);
+                    window.Release();
+                    sender.Suspend();
+                    await Task.Delay(250, token);
+                    continue;
+                }
                 if (packet.IsEmpty) { window.Release(); continue; }
-                var sent = new Sent(start);
+                var sent = new Sent(start, capturing);
                 outstanding.Enqueue(sent);
                 long write = Stopwatch.GetTimestamp();
                 await link.Video.WriteAsync(packet, token);
@@ -222,7 +272,8 @@ internal sealed class ViewerSession
     }
 
     public async Task Run(Link link, Preset preset, Func<Size, nint> surface,
-        Action<SKBitmap> presentCpu, Action<FrameInfo> received, CancellationToken ct)
+        Action<SKBitmap> presentCpu, Action<FrameInfo> received, CancellationToken ct,
+        IProgress<bool>? desktopPaused = null)
     {
         // Field C requests input-state notifications. Older hosts ignore it.
         await new MessageData(Op.Start, (int)preset, GameVideo.Capabilities, 1).Write(link.Control, ct);
@@ -251,6 +302,11 @@ internal sealed class ViewerSession
             while (true)
             {
                 var data = await MessageData.Read(link.Control, token);
+                if (data.Op == Op.DesktopPaused)
+                {
+                    desktopPaused?.Report(data.A != 0);
+                    continue;
+                }
                 if (data.Op == Op.InputState)
                 {
                     Volatile.Write(ref _blocked, data.A);

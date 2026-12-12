@@ -72,12 +72,12 @@ internal sealed partial class Viewer
             sound.Enabled = _audio?.Available == true;
             sound.Checked = _audio?.Enabled == true;
             sound.Text = sound.Enabled ? "播放被控端声音" : "本次连接未启用声音";
-            route.Enabled = manager.Enabled = desktop.Enabled = switcher.Enabled = _interactive && _screen.Ready;
+            route.Enabled = manager.Enabled = desktop.Enabled = switcher.Enabled = CanControl;
             route.Checked = route.Enabled && _routing;
             watch.Text = _interactive ? "切换为只看" : "恢复控制";
             full.Text = _full ? "退出全屏" : "进入全屏";
             relative.Visible = _game;
-            relative.Enabled = _interactive && _screen.Ready;
+            relative.Enabled = CanControl;
             _bubble.Invalidate();
         };
         _quick.Closed += (_, _) =>
@@ -94,7 +94,7 @@ internal sealed partial class Viewer
 
     private void SendChord(params (Keys Key, int Scan)[] keys)
     {
-        if (!_interactive || !_screen.Ready) return;
+        if (!CanControl) return;
         _session.Send(new(Op.Release));
         foreach (var k in keys) _session.Send(new(Op.KeyDown, (int)k.Key, k.Scan));
         foreach (var k in keys.Reverse()) _session.Send(new(Op.KeyUp, (int)k.Key, k.Scan));
@@ -102,7 +102,7 @@ internal sealed partial class Viewer
 
     private void SyncRouting()
     {
-        if (!_routing || !_interactive || !_screen.Ready || !_screen.Focused || ActiveForm != this ||
+        if (!_routing || !CanControl || !_screen.Focused || ActiveForm != this ||
             _bubble.MenuOpen || _stop.IsCancellationRequested)
             _shortcuts.Dispose();
         else if (!_shortcuts.Begin(Handle, _screen.Handle))
@@ -110,14 +110,14 @@ internal sealed partial class Viewer
             _routing = false;
             Notice("无法启用系统组合键转发，可使用气泡中的远端快捷操作。");
         }
-        _screen.ImeMode = _routing && _interactive ? ImeMode.Disable : ImeMode.Inherit;
+        _screen.ImeMode = _routing && CanControl ? ImeMode.Disable : ImeMode.Inherit;
         RefreshBubble();
     }
 
     private void RefreshBubble()
     {
         bool muted = _audio?.Enabled != true;
-        bool routing = _routing && _interactive && _screen.Focused && ActiveForm == this;
+        bool routing = _routing && CanControl && _screen.Focused && ActiveForm == this;
         if (_bubble.Muted == muted && _bubble.Routing == routing) return;
         _bubble.Muted = muted;
         _bubble.Routing = routing;

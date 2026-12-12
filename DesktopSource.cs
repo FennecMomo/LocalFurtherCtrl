@@ -18,6 +18,14 @@ internal sealed class DesktopSource : IFrameSource
     [DllImport("LfcCapture")] private static extern int ReadDesktopFrame(nint capture, nint data, int stride, int timeout);
     [DllImport("LfcCapture")] private static extern void CloseDesktopCapture(nint capture);
     [DllImport("user32")] private static extern int GetSystemMetrics(int index);
+    [DllImport("kernel32")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32")] private static extern nint GetThreadDesktop(uint thread);
+    [DllImport("user32", EntryPoint = "GetUserObjectInformationW")]
+    private static extern bool GetUserObjectInformation(nint desktop, int index, out int value, int size, out int needed);
+
+    // Query only our own desktop. Never open or switch to the secure desktop.
+    public static bool Active => GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()),
+        6 /* UOI_IO */, out int active, sizeof(int), out _) && active != 0;
 
     private nint _capture;
     private readonly SKBitmap _raw;

@@ -10,6 +10,7 @@ internal sealed partial class Viewer : Form, IMessageFilter
     private readonly ViewerSession _session = new();
     private readonly CancellationTokenSource _stop;
     private readonly DesktopView _screen;
+    private readonly Label _waiting;
     private readonly Panel _bar;
     private readonly Label _stats;
     private readonly Button _mode;
@@ -23,6 +24,8 @@ internal sealed partial class Viewer : Form, IMessageFilter
     private int _updates;
     private long _bytes;
     private bool _interactive = true;
+    private bool _paused;
+    private bool CanControl => _interactive && _screen.Ready && !_paused;
     private bool _full;
     private bool _game;
     private FormWindowState _oldState;
@@ -46,6 +49,14 @@ internal sealed partial class Viewer : Form, IMessageFilter
         StartPosition = FormStartPosition.CenterScreen;
         _screen = new DesktopView { Dock = DockStyle.Fill, TabStop = true };
         Controls.Add(_screen);
+        _waiting = new Label
+        {
+            Dock = DockStyle.Fill, Visible = false, BackColor = Theme.Ink, ForeColor = Color.White,
+            Font = Theme.Font(12), TextAlign = ContentAlignment.MiddleCenter,
+            Text = "连接已保持，正在等待被控端桌面恢复\r\n\r\n如有 Windows 授权提示，请在被控电脑上处理。\r\n返回桌面后画面会自动恢复。"
+        };
+        _screen.Controls.Add(_waiting);
+        _waiting.BringToFront();
         _bar = new Panel { Dock = DockStyle.Top, Height = 50 };
         Controls.Add(_bar);
         _stats = Theme.TextAt(_bar, "正在接收第一帧…", 12, 0, 740, 50, 9.5f, false, Color.White);
@@ -125,7 +136,7 @@ internal sealed partial class Viewer : Form, IMessageFilter
                 Volatile.Write(ref _lastFrame, frame);
                 Interlocked.Increment(ref _updates);
                 Interlocked.Add(ref _bytes, frame.Bytes);
-            }, _stop.Token);
+            }, _stop.Token, new Progress<bool>(SetDesktopPaused));
         }
         finally
         {
@@ -139,17 +150,35 @@ internal sealed partial class Viewer : Form, IMessageFilter
         }
     }
 
+    private void SetDesktopPaused(bool paused)
+    {
+        if (IsDisposed || _stop.IsCancellationRequested) return;
+        _paused = paused;
+        if (paused) ReleaseKeys();
+        _waiting.Visible = paused;
+        _mouseMode.Enabled = _interactive && !paused;
+        SyncRouting();
+        UpdateStats();
+    }
+
     private void Notice(string text)
     {
         if (IsDisposed || _stop.IsCancellationRequested) return;
         _notice = text;
         _noticeUntil = Environment.TickCount64 + 4000;
-        if (!_session.InputBlocked) _stats.Text = text;
+        if (!_paused && !_session.InputBlocked) _stats.Text = text;
     }
 
     private void UpdateStats()
     {
         RefreshBubble();
+        if (_paused)
+        {
+            _stats.ForeColor = Color.FromArgb(255, 198, 129);
+            _stats.Text = "连接正常 · 画面和远程键鼠已暂停";
+            _detail.SetToolTip(_stats, _waiting.Text);
+            return;
+        }
         var latest = Volatile.Read(ref _lastFrame);
         if (latest == null) return;
         double seconds = _period.Elapsed.TotalSeconds;
@@ -192,7 +221,7 @@ internal sealed partial class Viewer : Form, IMessageFilter
     {
         ReleaseKeys();
         _interactive = !_interactive;
-        _mouseMode.Enabled = _interactive;
+        _mouseMode.Enabled = _interactive && !_paused;
         _mode.Text = _interactive ? "只看 F12" : "控制 F12";
         _screen.Cursor = _interactive ? Cursors.Default : Cursors.No;
         _screen.Focus();
@@ -237,7 +266,7 @@ internal sealed partial class Viewer : Form, IMessageFilter
 
     private void ToggleRelative()
     {
-        if (!_game || !_interactive || !_screen.Ready || ActiveForm != this) return;
+        if (!_game || !CanControl || ActiveForm != this) return;
         bool enter = !_relative.Enabled;
         ReleaseKeys();
         _screen.Focus();
@@ -275,12 +304,12 @@ internal sealed partial class Viewer : Form, IMessageFilter
             }
             return true;
         }
-        if (!_interactive || !_screen.Focused || !_screen.Ready) return false;
+        if (!CanControl || !_screen.Focused) return false;
         _session.Send(new(down ? Op.KeyDown : Op.KeyUp, (int)key, (int)((long)m.LParam >> 16) & 0x1ff));
         return true;
     }
 
-    private bool CanDrop => _interactive && !_relative.Enabled && _screen.Ready && _share?.Files == true;
+    private bool CanDrop => CanControl && !_relative.Enabled && _share?.Files == true;
 
     private static Point NormalizePoint(Point p, Rectangle rect) => new(
         (int)Math.Clamp((p.X - rect.X) * 65535L / Math.Max(1, rect.Width - 1), 0, 65535),
@@ -305,7 +334,7 @@ internal sealed partial class Viewer : Form, IMessageFilter
 
     private void MouseEvent(Op op, MouseEventArgs e)
     {
-        if (!_interactive || !_screen.Ready || ActiveForm != this) return;
+        if (!CanControl || ActiveForm != this) return;
         Rectangle rect = _screen.ImageBounds;
         if (rect.Width < 1 || rect.Height < 1) return;
         if (!rect.Contains(e.Location) && op != Op.Up && !(op == Op.Move && _screen.Capture)) return;

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SkiaSharp;
@@ -32,8 +33,11 @@ internal static class GameVideo
 // The dimensions stay fixed and the next JPEG is always a full refresh.
 internal sealed class VideoSender : IDisposable
 {
+    private const int AccessLost = unchecked((int)0x887A0026); // DXGI_ERROR_ACCESS_LOST
     private readonly Preset _mode;
-    private readonly FrameEncoder _jpeg;
+    private readonly Func<Preset, IFrameSource>? _create;
+    private bool _allowVideo, _retriedVideo;
+    private FrameEncoder? _jpeg;
     private IFrameSource? _source;
     private nint _encoder;
     private byte[]? _packet;
@@ -43,13 +47,16 @@ internal sealed class VideoSender : IDisposable
     public VideoSender(Preset mode, Func<Preset, IFrameSource>? create, bool desktopVideo)
     {
         _mode = mode;
-        _jpeg = new FrameEncoder(mode.IsGame() ? Preset.Balanced : mode);
-        if (create != null) { _source = create(mode); return; }
-        if (!mode.UseVideo() || (!mode.IsGame() && !desktopVideo)) return;
-        var target = DesktopSource.Target(mode, DesktopSource.Primary);
+        _create = create;
+        _allowVideo = create == null && mode.UseVideo() && (mode.IsGame() || desktopVideo);
+    }
+
+    private void OpenVideo()
+    {
+        var target = DesktopSource.Target(_mode, DesktopSource.Primary);
         try
         {
-            int hr = GameVideo.OpenVideoEncoder(target.Width, target.Height, mode.Rate(), mode.Bitrate(), out _encoder);
+            int hr = GameVideo.OpenVideoEncoder(target.Width, target.Height, _mode.Rate(), _mode.Bitrate(), out _encoder);
             if (hr < 0) { Trace.TraceWarning("StartEncoder: {0:X8}", hr); return; }
             _packet = new byte[Frames.Header + GameVideo.Limit];
             BitConverter.TryWriteBytes(_packet.AsSpan(4), target.Width);
@@ -60,8 +67,14 @@ internal sealed class VideoSender : IDisposable
         catch (Exception e) when (GameVideo.Missing(e)) { Trace.TraceWarning("{0}", e.Message); }
     }
 
-    public unsafe ReadOnlyMemory<byte> Next(long start, bool forceDesktop)
+    // False means the capture needs to be reopened. An empty successful
+    // packet just means the desktop has not changed.
+    public unsafe bool TryNext(long start, bool forceDesktop, out ReadOnlyMemory<byte> packet)
     {
+        packet = default;
+        if (!DesktopSource.Active) { _retriedVideo = false; return false; }
+        if (forceDesktop) _allowVideo = false;
+        if (_allowVideo && _encoder == 0 && _source == null) OpenVideo();
         if (_encoder != 0)
         {
             if (!forceDesktop)
@@ -71,29 +84,52 @@ internal sealed class VideoSender : IDisposable
                     int hr = GameVideo.EncodeDesktop(_encoder, buffer + Frames.Header, GameVideo.Limit, out int length);
                     if (hr >= 0)
                     {
-                        if (length == 0) return default;
+                        if (length == 0) return true;
+                        _retriedVideo = false;
                         BitConverter.TryWriteBytes(_packet, length);
                         BitConverter.TryWriteBytes(_packet.AsSpan(20), (int)Stopwatch.GetElapsedTime(start).TotalMicroseconds);
-                        return _packet.AsMemory(0, Frames.Header + length);
+                        packet = _packet.AsMemory(0, Frames.Header + length);
+                        return true;
                     }
                     Trace.TraceWarning("EncodeDesktop: {0:X8}", hr);
+                    // A desktop switch can invalidate DXGI between the check
+                    // above and AcquireNextFrame. Reopen once before falling back.
+                    if (hr == AccessLost && !_retriedVideo) { _retriedVideo = true; return false; }
                 }
             }
-            GameVideo.CloseEncoder(_encoder);
-            _encoder = 0;
-            _packet = null;
+            CloseVideo();
+            if (!DesktopSource.Active) return false;
         }
-        _source ??= new DesktopSource(_mode);
-        var image = _source.Next();
-        return image == null ? default : _jpeg.Encode(image, start, _source.UsingDxgi);
+        _source ??= _create?.Invoke(_mode) ?? new DesktopSource(_mode);
+        SKBitmap? image;
+        try { image = _source.Next(); }
+        catch (Win32Exception) { return false; } // CopyFromScreen during desktop transition
+        catch (InvalidOperationException) when (!DesktopSource.Active) { return false; }
+        if (image == null) return true;
+        _jpeg ??= new FrameEncoder(_mode.IsGame() ? Preset.Balanced : _mode);
+        packet = _jpeg.Encode(image, start, _source.UsingDxgi);
+        // The receiver cannot switch back to H.264 after accepting JPEG.
+        _allowVideo = false;
+        return true;
     }
 
-    public void Dispose()
+    private void CloseVideo()
     {
         if (_encoder != 0) GameVideo.CloseEncoder(_encoder);
-        _source?.Dispose();
-        _jpeg.Dispose();
+        _encoder = 0;
+        _packet = null;
     }
+
+    public void Suspend()
+    {
+        CloseVideo();
+        _source?.Dispose();
+        _source = null;
+        _jpeg?.Dispose(); // the next JPEG must be a complete refresh
+        _jpeg = null;
+    }
+
+    public void Dispose() => Suspend();
 }
 
 internal sealed class GameDecoder(int fps) : IDisposable
