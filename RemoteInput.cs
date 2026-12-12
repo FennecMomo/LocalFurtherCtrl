@@ -22,25 +22,37 @@ internal sealed class RemoteInput(bool game) : IDisposable
     private readonly Dictionary<int, int> _keys = [];
     private readonly HashSet<int> _buttons = [];
 
-    private static void Send(Input input) => SendInput(1, ref input, 40);
+    // One wire message can position the pointer and also press a button.
+    // Keep any failure for that whole message. An ignored message makes
+    // no statement about whether Windows currently accepts input.
+    private bool? _accepted;
+    public bool? Blocked => !_accepted;
 
-    private void Key(int key, int scan, bool down)
+    private bool Send(Input input)
+    {
+        bool ok = SendInput(1, ref input, 40) == 1;
+        _accepted = (_accepted ?? true) && ok;
+        return ok;
+    }
+
+    private bool Key(int key, int scan, bool down)
     {
         // Bit 8 records an extended key such as right Ctrl or the arrow keys.
         uint flags = ((scan & 0x100) != 0 ? 1u : 0u) | (down ? 0u : 2u);
         bool physical = game && (scan & 255) != 0 && key != (int)Keys.Pause;
-        Send(new Input { Type = 1, Key = physical ? (ushort)0 : (ushort)key,
+        return Send(new Input { Type = 1, Key = physical ? (ushort)0 : (ushort)key,
             Scan = (ushort)(scan & 255), KeyFlags = flags | (physical ? 8u : 0u) });
     }
 
-    private static void Button(int button, bool down)
+    private bool Button(int button, bool down)
     {
         uint flag = button switch { 1 => 2, 2 => 8, 3 => 32, _ => 0 };
-        if (flag != 0) Send(new Input { MouseFlags = down ? flag : flag << 1 });
+        return flag != 0 && Send(new Input { MouseFlags = down ? flag : flag << 1 });
     }
 
     public void Apply(MessageData data)
     {
+        _accepted = null;
         switch (data.Op)
         {
             case Op.Relative:
@@ -54,15 +66,20 @@ internal sealed class RemoteInput(bool game) : IDisposable
             case Op.RelativeUp:
             case Op.RelativeWheel:
                 if (data.Op is Op.Move or Op.Down or Op.Up or Op.Wheel)
-                    Send(new Input { X = Math.Clamp(data.A, 0, 65535), Y = Math.Clamp(data.B, 0, 65535), MouseFlags = 0x8001 });
+                {
+                    bool positioned = Send(new Input { X = Math.Clamp(data.A, 0, 65535),
+                        Y = Math.Clamp(data.B, 0, 65535), MouseFlags = 0x8001 });
+                    if (!positioned && data.Op != Op.Up) return;
+                }
                 if (data.Op is Op.Wheel or Op.RelativeWheel)
                     Send(new Input { Data = data.C, MouseFlags = 0x0800 });
                 if (data.Op is Op.Down or Op.Up or Op.RelativeDown or Op.RelativeUp && data.C is >= 1 and <= 3)
                 {
                     bool down = data.Op is Op.Down or Op.RelativeDown;
+                    if (!down && !_buttons.Contains(data.C)) return;
+                    if (!Button(data.C, down)) return;
                     if (down) _buttons.Add(data.C);
-                    else if (!_buttons.Remove(data.C)) return;
-                    Button(data.C, down);
+                    else _buttons.Remove(data.C);
                 }
                 break;
             case Op.KeyDown:
@@ -70,9 +87,10 @@ internal sealed class RemoteInput(bool game) : IDisposable
                 if (data.A is < 8 or > 254) break;
                 bool pressed = data.Op == Op.KeyDown;
                 int id = data.A | (data.B & 511) << 8;
+                if (!pressed && !_keys.ContainsKey(id)) return;
+                if (!Key(data.A, data.B, pressed)) return;
                 if (pressed) _keys[id] = data.B;
-                else if (!_keys.Remove(id)) return;
-                Key(data.A, data.B, pressed);
+                else _keys.Remove(id);
                 break;
             case Op.Release:
                 Release();
@@ -82,10 +100,10 @@ internal sealed class RemoteInput(bool game) : IDisposable
 
     private void Release()
     {
-        foreach (var (id, scan) in _keys) Key(id & 255, scan, false);
-        foreach (int button in _buttons) Button(button, false);
-        _keys.Clear();
-        _buttons.Clear();
+        foreach (var (id, scan) in _keys.ToArray())
+            if (Key(id & 255, scan, false)) _keys.Remove(id);
+        foreach (int button in _buttons.ToArray())
+            if (Button(button, false)) _buttons.Remove(button);
     }
 
     public void Dispose() => Release();

@@ -128,6 +128,14 @@ internal sealed class Viewer : Form, IMessageFilter
         _period.Restart();
         int updates = Interlocked.Exchange(ref _updates, 0);
         long bytes = Interlocked.Exchange(ref _bytes, 0);
+        if (_session.InputBlocked)
+        {
+            _stats.ForeColor = Color.FromArgb(255, 198, 129);
+            _stats.Text = "被控端未接收键鼠输入，请检查目标窗口是否以管理员身份运行。";
+            _detail.SetToolTip(_stats, "若目标程序需要管理员权限，请在被控电脑停止共享，以管理员身份重启远控后重新连接。");
+            return;
+        }
+        _stats.ForeColor = Color.White;
         var sample = _session.Timing;
         if (sample?.Frame.H264 != latest.H264 || sample?.Frame.Direct != latest.Direct) sample = null;
         var f = sample?.Frame ?? latest;

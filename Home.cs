@@ -1,5 +1,8 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Principal;
 
 namespace LocalFurtherCtrl;
 
@@ -36,11 +39,18 @@ internal static class Theme
 internal sealed class Home : Form
 {
     private readonly ComboBox _net, _preset;
-    private readonly Button _refresh, _share, _connect;
+    private readonly Button _refresh, _share, _connect, _restart;
     private readonly TextBox _address, _password, _code;
     private readonly Label _status, _hostHint;
     private CancellationTokenSource? _running;
     private bool _closing;
+    private readonly bool _admin = IsAdministrator();
+
+    private static bool IsAdministrator()
+    {
+        using var user = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(user).IsInRole(WindowsBuiltInRole.Administrator);
+    }
 
     public Home()
     {
@@ -70,8 +80,12 @@ internal sealed class Home : Form
 
         var host = Theme.Place(this, new Panel { BackColor = Color.White }, 28, 146, 384, 338);
         var client = Theme.Place(this, new Panel { BackColor = Color.White }, 428, 146, 384, 338);
-        Theme.TextAt(host, "共享这台电脑", 22, 16, 330, 34, 15, true);
-        Theme.TextAt(host, "对方可查看主屏并操作键盘和鼠标。", 23, 53, 332, 26, 10, false, Theme.Muted);
+        Theme.TextAt(host, "共享这台电脑", 22, 16, 205, 34, 15, true);
+        var level = Theme.TextAt(host, _admin ? "管理员权限" : "普通权限", 234, 17, 126, 33, 10, true,
+            _admin ? Theme.Stop : Theme.Muted);
+        level.TextAlign = ContentAlignment.MiddleRight;
+        Theme.TextAt(host, _admin ? "对方也能操作管理员窗口，请仅与可信设备共享。" : "对方可查看主屏并操作普通权限窗口。",
+            23, 53, 348, 26, 9.5f, false, Theme.Muted);
         Theme.TextAt(host, "本次连接码", 23, 95, 330, 24, 10, true, Theme.Muted);
         var codeBox = Theme.Place(host, new Panel { BackColor = Color.FromArgb(234, 248, 245) }, 24, 126, 336, 60);
         _code = Theme.Place(codeBox, new TextBox { ReadOnly = true, BorderStyle = BorderStyle.None,
@@ -80,6 +94,9 @@ internal sealed class Home : Form
         _hostHint = Theme.TextAt(host, "", 23, 194, 338, 62, 10, false, Theme.Muted);
         _share = Theme.Action(host, "开始共享", 24, 270, 336, 46, Theme.Ink);
         _share.Click += async (_, _) => await Toggle(true);
+        _restart = Theme.Action(host, "以管理员身份重启", 186, 270, 174, 46, Theme.Muted);
+        _restart.Click += (_, _) => RestartAsAdministrator();
+        _restart.Visible = !_admin;
 
         Theme.TextAt(client, "控制另一台电脑", 22, 16, 330, 34, 15, true);
         Theme.TextAt(client, "输入对方窗口显示的本机地址和连接码。", 23, 53, 345, 26, 10, false, Theme.Muted);
@@ -135,6 +152,9 @@ internal sealed class Home : Form
     private void SetBusy(bool? host)
     {
         _net.Enabled = _refresh.Enabled = _address.Enabled = _password.Enabled = _preset.Enabled = host == null;
+        bool offerRestart = !_admin && host == null;
+        _restart.Visible = offerRestart;
+        _share.Width = (offerRestart ? _restart.Left - Math.Max(6, _restart.Height / 5) : _restart.Right) - _share.Left;
         _share.Enabled = host != false;
         _connect.Enabled = host != true;
         _share.Text = host == true ? "停止共享" : "开始共享";
@@ -144,8 +164,37 @@ internal sealed class Home : Form
         if (host == null)
         {
             _code.Text = "---- ---- ----";
-            _hostHint.Text = "开启后，把上方的 IPv4 地址和连接码\r\n告诉对方。断开后自动停止共享。";
+            _hostHint.Text = _admin
+                ? "开启后，把上方的 IPv4 地址和连接码\r\n告诉对方。断开后自动停止共享。"
+                : "一般操作直接开始共享。若要控制管理员窗口，\r\n请先在本机以管理员身份重启本程序。";
         }
+    }
+
+    // Only offered from the idle local window. No session, credentials or
+    // connection arguments are carried into the new process.
+    private void RestartAsAdministrator()
+    {
+        if (_admin || _running != null) return;
+        string? exe = Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exe) || Path.GetFileName(exe).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            Status("请从被控电脑右键单击 LocalFurtherCtrl.exe，选择「以管理员身份运行」。", true);
+            return;
+        }
+        try
+        {
+            using var elevated = Process.Start(new ProcessStartInfo(exe)
+            {
+                UseShellExecute = true, Verb = "runas", WorkingDirectory = Path.GetDirectoryName(exe)!
+            });
+            if (elevated != null) Close();
+            else Status("未能重新启动，仍为普通权限。", true);
+        }
+        catch (Win32Exception e) when (e.NativeErrorCode == 1223)
+        {
+            Status("已取消管理员启动，仍可使用普通权限共享。");
+        }
+        catch (Exception e) { Status($"未能重新启动。{e.Message}", true); }
     }
 
     private async Task Toggle(bool host)
@@ -166,7 +215,13 @@ internal sealed class Home : Form
                 _code.Text = link.Peer.ToString();
                 _hostHint.Text = $"{link.Peer} 正在控制本机。\r\n点击下方按钮可随时断开。";
                 Status("正在共享主屏和键鼠。关闭此窗口也会断开连接。");
-                await Sessions.Host(link, cancel.Token);
+                var inputState = new Progress<bool>(blocked =>
+                {
+                    if (_running != cancel) return;
+                    if (blocked) Status("Windows 未接收远程键鼠输入，请检查当前窗口与被控端的权限等级。", true);
+                    else Status("正在共享主屏和键鼠。关闭此窗口也会断开连接。");
+                });
+                await Sessions.Host(link, cancel.Token, inputState: inputState);
             }
             else
             {

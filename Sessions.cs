@@ -10,7 +10,7 @@ namespace LocalFurtherCtrl;
 internal enum Op
 {
     Start = 1, Ping, Pong, Presented, Move, Down, Up, Wheel, KeyDown, KeyUp, Release,
-    UseDesktop, Relative, RelativeDown, RelativeUp, RelativeWheel, Timing
+    UseDesktop, Relative, RelativeDown, RelativeUp, RelativeWheel, Timing, InputState
 }
 
 internal readonly record struct MessageData(Op Op, int A = 0, int B = 0, int C = 0)
@@ -62,7 +62,7 @@ internal static class Sessions
     }
 
     public static async Task Host(Link link, CancellationToken ct, Func<Preset, IFrameSource>? create = null,
-        Action<MessageData>? handle = null)
+        Action<MessageData>? handle = null, IProgress<bool>? inputState = null)
     {
         var first = await MessageData.Read(link.Control, ct);
         if (first.Op != Op.Start || !Enum.IsDefined((Preset)first.A)) throw new InvalidDataException("不支持的画面模式。");
@@ -77,6 +77,7 @@ internal static class Sessions
         {
             int lastFrameUs = 0;
             MessageData timing = default;
+            bool blocked = false;
             while (true)
             {
                 var data = await MessageData.Read(link.Control, token);
@@ -98,7 +99,15 @@ internal static class Sessions
                         if (extended && timing.Op == Op.Timing) await timing.Write(link.Control, token);
                         break;
                     default:
-                        (handle ?? input.Apply)(data);
+                        if (handle != null) { handle(data); break; }
+                        input.Apply(data);
+                        if (input.Blocked is bool nowBlocked && blocked != nowBlocked)
+                        {
+                            blocked = nowBlocked;
+                            inputState?.Report(blocked);
+                            if (first.C == 1)
+                                await new MessageData(Op.InputState, blocked ? 1 : 0).Write(link.Control, token);
+                        }
                         break;
                 }
             }
@@ -163,6 +172,8 @@ internal sealed class ViewerSession
     private Item? _lastMove;
     private double _roundTrip = -1;
     private int _frameUs;
+    private int _blocked;
+    public bool InputBlocked => Volatile.Read(ref _blocked) != 0;
     private readonly FrameTiming?[] _recent = new FrameTiming?[256];
     private FrameTiming? _timing;
     public FrameTiming? Timing => Volatile.Read(ref _timing);
@@ -191,7 +202,8 @@ internal sealed class ViewerSession
     public async Task Run(Link link, Preset preset, Func<Size, nint> surface,
         Action<SKBitmap> presentCpu, Action<FrameInfo> received, CancellationToken ct)
     {
-        await new MessageData(Op.Start, (int)preset, GameVideo.Capabilities).Write(link.Control, ct);
+        // Field C requests input-state notifications. Older hosts ignore it.
+        await new MessageData(Op.Start, (int)preset, GameVideo.Capabilities, 1).Write(link.Control, ct);
         await Sessions.Run(link, ct, async token =>
         {
             await foreach (var item in _queue.Reader.ReadAllAsync(token))
@@ -217,6 +229,11 @@ internal sealed class ViewerSession
             while (true)
             {
                 var data = await MessageData.Read(link.Control, token);
+                if (data.Op == Op.InputState)
+                {
+                    Volatile.Write(ref _blocked, data.A);
+                    continue;
+                }
                 if (data.Op == Op.Timing)
                 {
                     var entry = Volatile.Read(ref _recent[data.A & 255]);
