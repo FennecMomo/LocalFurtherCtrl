@@ -11,7 +11,7 @@ internal enum Op
 {
     Start = 1, Ping, Pong, Presented, Move, Down, Up, Wheel, KeyDown, KeyUp, Release,
     UseDesktop, Relative, RelativeDown, RelativeUp, RelativeWheel, Timing, InputState, PullDrop,
-    DesktopPaused
+    DesktopPaused, Text
 }
 
 internal readonly record struct MessageData(Op Op, int A = 0, int B = 0, int C = 0)

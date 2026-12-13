@@ -1,0 +1,10 @@
+<resources>
+    <style name="Lfc" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#007663</item>
+        <item name="android:statusBarColor">#122835</item>
+        <item name="android:navigationBarColor">#122835</item>
+        <item name="android:windowBackground">#F3F7F9</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

@@ -35,9 +35,12 @@ internal sealed partial class Viewer : Form, IMessageFilter
     private string _notice = "";
     private long _noticeUntil;
 
-    public Viewer(string peer, CancellationTokenSource stop)
+    private readonly Action _minimizeToTray;
+
+    public Viewer(string peer, CancellationTokenSource stop, Action minimizeToTray)
     {
         _stop = stop;
+        _minimizeToTray = minimizeToTray;
         Text = $"{peer}   ·   LocalFurtherCtrl   |   F11 全屏   ·   F12 切换只看";
         Icon = Brand.Icon;
         AutoScaleDimensions = new SizeF(96, 96);
@@ -78,7 +81,7 @@ internal sealed partial class Viewer : Form, IMessageFilter
         _mouseMode.Click += (_, _) => ToggleRelative();
         _mode.Click += (_, _) => ToggleInput();
         expand.Click += (_, _) => ToggleFullScreen();
-        close.Click += (_, _) => Close();
+        close.Click += (_, _) => _stop.Cancel();
         _screen.MouseMove += (_, e) => MouseEvent(Op.Move, e);
         _screen.MouseDown += (_, e) => { _screen.Focus(); MouseEvent(Op.Down, e); };
         _screen.MouseUp += (_, e) => MouseEvent(Op.Up, e);
@@ -372,8 +375,22 @@ internal sealed partial class Viewer : Form, IMessageFilter
         _session.Send(new(op, p.X, p.Y, value));
     }
 
+    public void FocusRemote()
+    {
+        _screen.Focus();
+        SyncRouting();
+    }
+
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        if (e.CloseReason == CloseReason.UserClosing && !_stop.IsCancellationRequested)
+        {
+            e.Cancel = true;
+            _shortcuts.Dispose();
+            ReleaseKeys();
+            _minimizeToTray();
+            return;
+        }
         _routing = false;
         _shortcuts.Dispose();
         _relative.Dispose();

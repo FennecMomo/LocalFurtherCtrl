@@ -1,0 +1,32 @@
+buildscript {
+    repositories { google(); mavenCentral() }
+    dependencies { classpath 'com.android.tools.build:gradle:8.7.2' }
+}
+apply plugin: 'com.android.application'
+
+android {
+    namespace 'top.fennecmomo.localfurtherctrl'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'top.fennecmomo.localfurtherctrl'
+        minSdk 26
+        targetSdk 35
+        versionCode 700
+        versionName '0.7.0'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    if (System.getenv('LFC_KEYSTORE')) {
+        signingConfigs {
+            localRelease {
+                storeFile file(System.getenv('LFC_KEYSTORE'))
+                storePassword System.getenv('LFC_STORE_PASSWORD')
+                keyAlias 'localfurtherctrl'
+                keyPassword System.getenv('LFC_STORE_PASSWORD')
+            }
+        }
+        buildTypes.release.signingConfig = signingConfigs.localRelease
+    }
+}

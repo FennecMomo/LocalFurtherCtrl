@@ -63,7 +63,8 @@ internal sealed partial class Viewer
         var watch = Item("切换为只看", "F12", ToggleInput);
         var relative = Item("锁定鼠标", "F10", ToggleRelative);
         _quick.Items.Add(new ToolStripSeparator());
-        Item("断开连接", "", Close).ForeColor = Theme.Stop;
+        Item("收起到托盘", "", Close);
+        Item("断开连接", "", _stop.Cancel).ForeColor = Theme.Stop;
 
         _quick.Opening += (_, _) =>
         {

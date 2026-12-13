@@ -68,7 +68,7 @@ internal sealed partial class Home
         rail.Anchor = AnchorStyles.Top | bottom;
         Theme.Place(rail, new PictureBox { Image = Brand.Image, SizeMode = PictureBoxSizeMode.Zoom }, 20, 24, 46, 46);
         Theme.TextAt(rail, "LocalFurtherCtrl", 72, 22, 187, 30, 14.5f, true, Color.White);
-        Theme.TextAt(rail, "局域网直连   /   0.6.2", 73, 51, 176, 22, 9, false, Quiet);
+        Theme.TextAt(rail, "局域网直连   /   0.7.0", 73, 51, 176, 22, 9, false, Quiet);
         Theme.Place(rail, new Panel { BackColor = Slate }, 24, 96, 216, 1);
         Theme.TextAt(rail, "本机设备", 25, 115, 212, 25, 9.5f, false, Quiet);
         var machine = Theme.TextAt(rail, Environment.MachineName, 23, 141, 220, 36, 14.5f, true, Color.White);
@@ -134,6 +134,7 @@ internal sealed partial class Home
 
     private void UpdateControls()
     {
+        UpdateTray();
         bool idle = _running == null;
         _net.Enabled = _refresh.Enabled = _preset.Enabled = _clipboard.Enabled = _files.Enabled = _sound.Enabled = idle;
         _devices.Enabled = idle && _discovery != null;

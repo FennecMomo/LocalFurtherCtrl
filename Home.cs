@@ -48,23 +48,13 @@ internal sealed partial class Home : Form
     public Home()
     {
         BuildHome();
+        SetupTray();
         _refresh.Click += (_, _) => RefreshNetworks();
         _net.SelectedIndexChanged += (_, _) => { if (!_updating) SelectNetwork(); };
         _restart.Click += (_, _) => RestartAsAdministrator();
         _sound.CheckedChanged += (_, _) => Arm();
         _devices.Connect += peer => StartSession(peer, null);
-        _access.Click += (_, _) =>
-        {
-            if (_running != null)
-            {
-                if (_host) _allow = false;
-                _running.Cancel();
-                return;
-            }
-            _allow = !_allow;
-            Status(_allow ? "允许同网段运行本程序的设备连接本机。" : "已暂停本机接入，仍可连接其他设备。");
-            Arm();
-        };
+        _access.Click += (_, _) => ToggleAccess();
         Shown += (_, _) => RefreshNetworks();
         UpdateControls();
     }
@@ -207,6 +197,7 @@ internal sealed partial class Home : Form
                 if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
                 var caption = $"{_other}（{link.Peer}）正在控制本机。";
                 Text = caption + "  ·  LocalFurtherCtrl";
+                if (_inTray) _tray.ShowBalloonTip(4000, "本机正在共享", caption + "右键托盘图标可立即断开。", ToolTipIcon.Warning);
                 await using var share = await SessionShare.Open(link, true, options, s => Status(s), cancel.Token);
                 await using var sound = link.Audio == null ? null : new RemoteSound(link.Audio, true, s => Status(s), cancel.Token);
                 var inputState = new Progress<bool>(blocked =>
@@ -223,9 +214,10 @@ internal sealed partial class Home : Form
                 _discovery.Announce(false, device.Address);
                 using var link = await Link.Connect(lan, _identity, device, cancel.Token, _sound.Checked);
                 cancel.Token.ThrowIfCancellationRequested();
-                using var viewer = new Viewer($"{_other}  ·  {link.Peer}", cancel);
+                using var viewer = _viewer = new Viewer($"{_other}  ·  {link.Peer}", cancel, MinimizeToTray);
                 Hide();
-                viewer.Show();
+                if (_inTray) _ = viewer.Handle;
+                else viewer.Show();
                 await viewer.Play(link, (Preset)_preset.SelectedIndex, options);
             }
             Status("本次连接已结束。");
@@ -238,6 +230,7 @@ internal sealed partial class Home : Form
         catch (Exception ex) { Status(ex.GetBaseException().Message, true); }
         finally
         {
+            _viewer = null;
             _running = null;
             _host = false;
             _other = "";
@@ -246,7 +239,8 @@ internal sealed partial class Home : Form
             else
             {
                 Arm();
-                if (!Visible) { Show(); Activate(); }
+                if (_inTray) _tray.ShowBalloonTip(2500, "连接已结束", _status.Text, ToolTipIcon.Info);
+                else if (!Visible) { Show(); Activate(); }
             }
         }
     }
@@ -254,13 +248,19 @@ internal sealed partial class Home : Form
     private void RestartAsAdministrator()
     {
         if (_admin || _running != null) return;
-        if (Program.TryStartAsAdministrator(out var error)) Close();
+        if (Program.TryStartAsAdministrator(out var error)) ExitProgram();
         else Status(error ?? "已取消管理员启动，仍可使用普通权限共享。", error != null);
     }
 
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        if (!_closing && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            MinimizeToTray();
+            return;
+        }
         _closing = true;
         _listener?.Cancel();
         _running?.Cancel();
@@ -285,6 +285,8 @@ internal sealed partial class Home : Form
             _listener?.Cancel();
             _discovery?.Dispose();
             _identity?.Dispose();
+            _tray.Dispose();
+            _trayMenu.Dispose();
         }
         base.Dispose(disposing);
     }

@@ -9,10 +9,10 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PlatformTarget>x64</PlatformTarget>
-    <Version>0.6.2</Version>
+    <Version>0.7.0</Version>
     <Product>LocalFurtherCtrl</Product>
     <Description>局域网桌面直连</Description>
-    <DefaultItemExcludes>$(DefaultItemExcludes);dist/**;.work/**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);dist/**;.work/**;android/**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
     <KnownILLinkPack Update="Microsoft.NET.ILLink.Tasks" ILLinkPackVersion="8.0.31" />

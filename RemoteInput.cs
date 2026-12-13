@@ -55,6 +55,17 @@ internal sealed class RemoteInput(bool game) : IDisposable
         _accepted = null;
         switch (data.Op)
         {
+            case Op.Text:
+                // A mobile IME commits Unicode text, without changing the PC clipboard.
+                if (!System.Text.Rune.TryCreate(data.A, out var rune) || System.Text.Rune.IsControl(rune)) break;
+                Span<char> chars = stackalloc char[2];
+                int length = rune.EncodeToUtf16(chars);
+                for (int i = 0; i < length; i++)
+                {
+                    if (!Send(new Input { Type = 1, Scan = chars[i], KeyFlags = 4 })) break;
+                    Send(new Input { Type = 1, Scan = chars[i], KeyFlags = 6 });
+                }
+                break;
             case Op.Relative:
                 Send(new Input { X = data.A, Y = data.B, MouseFlags = 0x0001 });
                 break;
