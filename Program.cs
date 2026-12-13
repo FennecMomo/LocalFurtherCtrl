@@ -28,6 +28,9 @@ internal static class Program
                 MessageBox.Show(error, "LocalFurtherCtrl", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+        // No tray, discovery, capture or listener until the update check admits this build.
+        using (var gate = new StartupUpdate())
+            if (gate.ShowDialog() != DialogResult.OK) return;
         Application.Run(new Home());
     }
 

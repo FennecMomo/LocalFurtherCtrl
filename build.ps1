@@ -1,4 +1,4 @@
-param([switch] $NativeOnly, [string] $Output = 'dist')
+param([switch] $NativeOnly, [string] $Output = 'dist', [switch] $SignUpdate)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -18,6 +18,7 @@ try {
     if ($NativeOnly) { return }
     dotnet publish LocalFurtherCtrl.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:NuGetAudit=false -p:DebugType=None -o $Output
     if ($LASTEXITCODE) { throw 'Publish failed.' }
+    if ($SignUpdate) { & "$PSScriptRoot/scripts/Sign-Update.ps1" -File (Join-Path $Output 'LocalFurtherCtrl.exe') }
     $packages = (Get-Content -LiteralPath obj/project.assets.json -Raw | ConvertFrom-Json).packageFolders.PSObject.Properties.Name
     foreach ($folder in $packages) {
         $notices = Join-Path $folder 'skiasharp.nativeassets.win32/3.119.0/THIRD-PARTY-NOTICES.txt'

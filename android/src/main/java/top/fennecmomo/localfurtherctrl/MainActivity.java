@@ -31,6 +31,7 @@ public final class MainActivity extends Activity {
     private TextView fast, clear;
     private boolean balanced=true, withSound=true, active, paused;
     private Discovery discovery;
+    private UpdateScreen update;
     private Session session;
     private AlertDialog dialog;
     private String listKey = "";
@@ -78,12 +79,23 @@ public final class MainActivity extends Activity {
             return i;
         });
         setContentView(root);
-        home();
     }
 
     @Override public void onStart() {
         super.onStart();
         active=true;
+        if (update==null) {
+            root.removeAllViews();
+            update=new UpdateScreen(this,root,this::admit);
+            update.start();
+        }
+        update.resume();
+    }
+    private void admit() {
+        if (!active || update==null) return;
+        update.close();
+        update=null;
+        home();
         discovery = new Discovery(this,(label,peers)->runOnUiThread(()->{
             if (!active || session!=null) return;
             network.setText(label);
@@ -93,8 +105,17 @@ public final class MainActivity extends Activity {
     @Override public void onStop() {
         active=false;
         if (session!=null) session.finish("");
-        discovery.close();
+        if (discovery!=null) { discovery.close(); discovery=null; }
+        if (update!=null) update.pause();
         super.onStop();
+    }
+    @Override public void onDestroy() {
+        if (update!=null) update.close();
+        super.onDestroy();
+    }
+    @Override protected void onActivityResult(int request,int result,android.content.Intent data) {
+        super.onActivityResult(request,result,data);
+        if (update!=null) update.returned(request);
     }
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
@@ -177,7 +198,7 @@ public final class MainActivity extends Activity {
         space(main,8);
         main.addView(text("拖动虚拟鼠标移动指针，点左、中、右键。\n轻点画面定位，拖动平移，双指缩放。\n点悬浮球可转横屏、开麦或切换触控。",14,SLATE,false));
         space(main,18);
-        main.addView(text("仅在可信 Wi-Fi 下使用   ·   0.8.0",12,SLATE,false));
+        main.addView(text("仅在可信 Wi-Fi 下使用   ·   "+ShareUpdate.installedVersion(this),12,SLATE,false));
     }
 
     private void select(boolean high) {
