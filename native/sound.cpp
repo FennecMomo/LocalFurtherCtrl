@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <initguid.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
@@ -16,6 +18,25 @@ struct Apartment {
     HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     ~Apartment() { if (SUCCEEDED(result)) CoUninitialize(); }
 };
+
+// Route 1 is VB-CABLE. Never replace a missing cable with a physical speaker.
+bool cable(IMMDeviceEnumerator* devices, IMMDevice** result) {
+    ComPtr<IMMDeviceCollection> collection;
+    UINT count = 0;
+    if (FAILED(devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection)) ||
+        FAILED(collection->GetCount(&count))) return false;
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<IMMDevice> device;
+        ComPtr<IPropertyStore> properties;
+        if (FAILED(collection->Item(i, &device)) || FAILED(device->OpenPropertyStore(STGM_READ, &properties))) continue;
+        PROPVARIANT name{};
+        bool match = SUCCEEDED(properties->GetValue(PKEY_Device_FriendlyName, &name)) &&
+            name.vt == VT_LPWSTR && name.pwszVal && _wcsnicmp(name.pwszVal, L"CABLE Input (VB-Audio", 21) == 0;
+        PropVariantClear(&name);
+        if (match) { *result = device.Detach(); return true; }
+    }
+    return false;
+}
 
 struct Endpoint {
     Apartment com;
@@ -36,14 +57,15 @@ struct Endpoint {
         CoTaskMemFree(mix);
     }
 
-    bool open(UINT32 playbackRate) {
+    bool open(UINT32 playbackRate, int route = 0, bool microphone = false) {
         if (FAILED(com.result) || !ready) return false;
         ComPtr<IMMDeviceEnumerator> devices;
         ComPtr<IMMDevice> device;
-        // Both sides use the render endpoint. Never request a microphone.
-        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices))) ||
-            FAILED(devices->GetDefaultAudioEndpoint(eRender, eConsole, &device)) ||
-            FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client))) return false;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices)))) return false;
+        if (route == 1) {
+            if (!cable(devices.Get(), &device)) return false;
+        } else if (FAILED(devices->GetDefaultAudioEndpoint(microphone ? eCapture : eRender, eConsole, &device))) return false;
+        if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client))) return false;
 
         DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
         WAVEFORMATEX pcm{WAVE_FORMAT_PCM, 2, playbackRate, playbackRate * 4, 4, 16, 0};
@@ -57,7 +79,7 @@ struct Endpoint {
                 mix->wBitsPerSample != 24 && mix->wBitsPerSample != 32))) return false;
             if (mix->nBlockAlign != mix->nChannels * (mix->wBitsPerSample / 8)) return false;
             rate = mix->nSamplesPerSec;
-            flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+            if (!microphone) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
         } else {
             rate = playbackRate;
             flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -138,6 +160,25 @@ extern "C" __declspec(dllexport) Endpoint* OpenSound(UINT32 playbackRate, UINT32
     try {
         auto endpoint = std::make_unique<Endpoint>();
         if (!endpoint->open(playbackRate)) return nullptr;
+        *actualRate = endpoint->rate;
+        return endpoint.release();
+    } catch (...) { return nullptr; }
+}
+
+extern "C" __declspec(dllexport) int VoiceRoute() {
+    Apartment com;
+    ComPtr<IMMDeviceEnumerator> devices;
+    ComPtr<IMMDevice> device;
+    if (FAILED(com.result) || FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+        IID_PPV_ARGS(&devices)))) return 0;
+    if (cable(devices.Get(), &device)) return 1;
+    return SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eConsole, &device)) ? 2 : 0;
+}
+
+extern "C" __declspec(dllexport) Endpoint* OpenVoice(UINT32 playbackRate, int route, UINT32* actualRate) {
+    try {
+        auto endpoint = std::make_unique<Endpoint>();
+        if (!endpoint->open(playbackRate, route, playbackRate == 0)) return nullptr;
         *actualRate = endpoint->rate;
         return endpoint.release();
     } catch (...) { return nullptr; }

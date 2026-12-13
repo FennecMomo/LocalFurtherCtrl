@@ -112,6 +112,23 @@ internal sealed partial class Viewer : Form, IMessageFilter
         _share = share;
         await using var audio = link.Audio == null ? null : new RemoteSound(link.Audio, false, Notice, _stop.Token);
         _audio = audio;
+        await using var voice = new RemoteVoice(link.Video, false, null, Notice, _stop.Token);
+        _voice = voice;
+        var progress = new Progress<(int Route, int Errors)>(result =>
+        {
+            if (_voice == null) return;
+            _voiceRoute = result.Route;
+            if (result.Errors != _voiceErrors || result.Route == 0)
+            {
+                _voiceErrors = result.Errors;
+                _voice.SetEnabled(false);
+                if (result.Errors > 0) Notice("被控电脑无法接收麦克风，请检查输出设备。");
+            }
+            RefreshBubble();
+        });
+        _session.VoiceChanged += (route, errors) => ((IProgress<(int,int)>)progress).Report((route, errors));
+        VisibleChanged += (_, _) => { if (!Visible) _voice?.SetEnabled(false); };
+        Resize += (_, _) => { if (WindowState == FormWindowState.Minimized) _voice?.SetEnabled(false); };
         RefreshBubble();
         Application.AddMessageFilter(this);
         _period.Start();
@@ -149,6 +166,7 @@ internal sealed partial class Viewer : Form, IMessageFilter
             _routing = false;
             _shortcuts.Dispose();
             _audio = null;
+            _voice = null;
             _share = null;
             _relative.Dispose();
             Application.RemoveMessageFilter(this);
@@ -160,7 +178,7 @@ internal sealed partial class Viewer : Form, IMessageFilter
     {
         if (IsDisposed || _stop.IsCancellationRequested) return;
         _paused = paused;
-        if (paused) ReleaseKeys();
+        if (paused) { ReleaseKeys(); _voice?.SetEnabled(false); }
         _waiting.Visible = paused;
         _mouseMode.Enabled = _interactive && !paused;
         SyncRouting();

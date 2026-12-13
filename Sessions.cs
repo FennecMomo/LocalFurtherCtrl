@@ -11,7 +11,7 @@ internal enum Op
 {
     Start = 1, Ping, Pong, Presented, Move, Down, Up, Wheel, KeyDown, KeyUp, Release,
     UseDesktop, Relative, RelativeDown, RelativeUp, RelativeWheel, Timing, InputState, PullDrop,
-    DesktopPaused, Text
+    DesktopPaused, Text, CursorQuery, CursorReply, VoiceInfo
 }
 
 internal readonly record struct MessageData(Op Op, int A = 0, int B = 0, int C = 0)
@@ -64,7 +64,8 @@ internal static class Sessions
     }
 
     public static async Task Host(Link link, CancellationToken ct, Func<Preset, IFrameSource>? create = null,
-        Action<MessageData>? handle = null, IProgress<bool>? inputState = null, SessionShare? share = null)
+        Action<MessageData>? handle = null, IProgress<bool>? inputState = null, SessionShare? share = null,
+        RemoteVoice? voice = null, Func<bool>? textCursor = null)
     {
         var first = await MessageData.Read(link.Control, ct);
         if (first.Op != Op.Start || !Enum.IsDefined((Preset)first.A)) throw new InvalidDataException("不支持的画面模式。");
@@ -80,7 +81,8 @@ internal static class Sessions
         {
             int lastFrameUs = 0;
             MessageData timing = default;
-            bool blocked = false, paused = false;
+            bool blocked = false, paused = false, voiceRequested = false;
+            MessageData lastVoice = default;
             int displayed = 0;
             Point? leftStart = null;
             while (true)
@@ -124,8 +126,21 @@ internal static class Sessions
                     await new MessageData(Op.DesktopPaused, paused ? 1 : 0).Write(link.Control, token);
                 }
                 if (receipt) continue;
+                if (data.Op == Op.VoiceInfo) voiceRequested = true;
+                if (voiceRequested && voice != null && data.Op is Op.VoiceInfo or Op.Ping)
+                {
+                    var info = new MessageData(Op.VoiceInfo, voice.Route, voice.Errors);
+                    if (lastVoice != info) await info.Write(link.Control, token);
+                    lastVoice = info;
+                }
                 switch (data.Op)
                 {
+                    case Op.VoiceInfo:
+                        break;
+                    case Op.CursorQuery:
+                        bool text = !paused && !blocked && (textCursor?.Invoke() ?? RemoteInput.IsTextCursor());
+                        await new MessageData(Op.CursorReply, data.A, text ? 1 : 0).Write(link.Control, token);
+                        break;
                     case Op.Ping:
                         await (data with { Op = Op.Pong, C = lastFrameUs }).Write(link.Control, token);
                         if (extended && timing.Op == Op.Timing) await timing.Write(link.Control, token);
@@ -246,6 +261,7 @@ internal sealed class ViewerSession
     private int _frameUs;
     private int _blocked;
     public bool InputBlocked => Volatile.Read(ref _blocked) != 0;
+    public event Action<int,int>? VoiceChanged;
     private readonly FrameTiming?[] _recent = new FrameTiming?[256];
     private FrameTiming? _timing;
     public FrameTiming? Timing => Volatile.Read(ref _timing);
@@ -277,6 +293,7 @@ internal sealed class ViewerSession
     {
         // Field C requests input-state notifications. Older hosts ignore it.
         await new MessageData(Op.Start, (int)preset, GameVideo.Capabilities, 1).Write(link.Control, ct);
+        Send(new(Op.VoiceInfo));
         await Sessions.Run(link, ct, async token =>
         {
             await foreach (var item in _queue.Reader.ReadAllAsync(token))
@@ -302,6 +319,7 @@ internal sealed class ViewerSession
             while (true)
             {
                 var data = await MessageData.Read(link.Control, token);
+                if (data.Op == Op.VoiceInfo) { VoiceChanged?.Invoke(data.A, data.B); continue; }
                 if (data.Op == Op.DesktopPaused)
                 {
                     desktopPaused?.Report(data.A != 0);

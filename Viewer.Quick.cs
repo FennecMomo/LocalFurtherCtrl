@@ -6,6 +6,8 @@ internal sealed partial class Viewer
     private readonly QuickBubble _bubble;
     private readonly RemoteShortcuts _shortcuts;
     private RemoteSound? _audio;
+    private RemoteVoice? _voice;
+    private int _voiceRoute, _voiceErrors;
     private bool _routing = true;
 
     private void SetupQuickMenu()
@@ -41,6 +43,19 @@ internal sealed partial class Viewer
             Notice(_audio.Enabled ? "已开启被控端声音。" : "已静音，被控电脑仍可正常播放。");
             RefreshBubble();
         });
+        var mic = Item("麦克风", "", () =>
+        {
+            if (_voice == null) return;
+            if (_voice.Enabled) { _voice.SetEnabled(false); Notice("麦克风已关闭。"); }
+            else if (_voiceRoute != 0 && !_paused)
+            {
+                _voice.SetEnabled(true);
+                Notice(_voiceRoute == RemoteVoice.Cable ? "正在发送麦克风，远端应用请选择 CABLE Output。"
+                    : "麦克风正在被控电脑外放，系统声音回传暂停。");
+            }
+            RefreshBubble();
+        });
+        mic.ToolTipText = "被控电脑安装 VB-CABLE 后可在应用里选择 CABLE Output。收起控制窗口会关闭麦克风。";
         var route = Item("完全控制 · 快捷键交给远端", "", () =>
         {
             ReleaseKeys();
@@ -72,6 +87,14 @@ internal sealed partial class Viewer
             ReleaseKeys();
             sound.Enabled = _audio?.Available == true;
             sound.Checked = _audio?.Enabled == true;
+            mic.Enabled = _voice != null && _voiceRoute != 0 && !_paused;
+            mic.Checked = _voice?.Enabled == true;
+            mic.Text = _voiceRoute switch
+            {
+                RemoteVoice.Cable => "发送本机麦克风到远端应用 · VB-CABLE",
+                RemoteVoice.Speakers => "在被控电脑外放本机麦克风 · 暂停声音回传",
+                _ => "麦克风不可用 · 检查被控端版本和设备"
+            };
             sound.Text = sound.Enabled ? "播放被控端声音" : "本次连接未启用声音";
             route.Enabled = manager.Enabled = desktop.Enabled = switcher.Enabled = CanControl;
             route.Checked = _routing;
@@ -119,7 +142,9 @@ internal sealed partial class Viewer
     {
         bool muted = _audio?.Enabled != true;
         bool routing = _routing && CanControl && _screen.Focused && ActiveForm == this;
-        if (_bubble.Muted == muted && _bubble.Routing == routing) return;
+        bool speaking = _voice?.Enabled == true;
+        if (_bubble.Muted == muted && _bubble.Routing == routing && _bubble.Speaking == speaking) return;
+        _bubble.Speaking = speaking;
         _bubble.Muted = muted;
         _bubble.Routing = routing;
         _bubble.Invalidate();

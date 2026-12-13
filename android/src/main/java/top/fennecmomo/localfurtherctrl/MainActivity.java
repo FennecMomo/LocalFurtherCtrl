@@ -1,6 +1,8 @@
 package top.fennecmomo.localfurtherctrl;
 
 import android.app.*;
+import android.Manifest;
+import android.content.pm.*;
 import android.content.res.Configuration;
 import android.graphics.*;
 import android.graphics.drawable.*;
@@ -15,10 +17,17 @@ public final class MainActivity extends Activity {
             SLATE=0xff58717e, PALE=0xffddf6ee, WHITE=Color.WHITE;
     private FrameLayout root;
     private LinearLayout list;
-    private TextView network, count, stats, cover, speaker, gesture;
+    private TextView network, count, stats, cover, speaker, rotate, orientation, expand, mode;
+    private TextView info, type, mic, guide, orb;
+    private FrameLayout menu;
+    private KeyboardBridge keyboard;
+    private boolean hasAudio, muted, live;
+    private float orbX=1, orbY=.13f;
+    private int query,voiceRoute;
+    private Session pendingMic;
     private CheckBox sound;
     private boolean full;
-    private View header, toolbar, leaveFull;
+    private View header, inputBar;
     private TextView fast, clear;
     private boolean balanced=true, withSound=true, active, paused;
     private Discovery discovery;
@@ -93,13 +102,22 @@ public final class MainActivity extends Activity {
     }
     @Override public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
-        if (session!=null) gesture.setVisibility(full || landscape()?View.GONE:View.VISIBLE);
+        if (session!=null) refreshMenu();
     }
     private boolean landscape() {
         return getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
     }
     private void home() {
-        if (full) setFull(false);
+        if (full) { full=false; systemBars(false); }
+        if (getRequestedOrientation()!=ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        muted=false;
+        // A detached view can retain the decoder bitmap, socket objects and old keyboard.
+        dialog=null;
+        header=inputBar=null;
+        menu=null;
+        keyboard=null;
+        stats=cover=speaker=rotate=orientation=expand=mode=info=type=mic=guide=orb=null;
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         root.removeAllViews();
         listKey="";
@@ -157,9 +175,9 @@ public final class MainActivity extends Activity {
         space(main,22);
         main.addView(text("使用手势",15,INK,true));
         space(main,8);
-        main.addView(text("轻点左键，长按右键，单指拖动。\n双指滚动或缩放，放大后双指平移。",14,SLATE,false));
+        main.addView(text("拖动虚拟鼠标移动指针，点左、中、右键。\n轻点画面定位，拖动平移，双指缩放。\n点悬浮球可转横屏、开麦或切换触控。",14,SLATE,false));
         space(main,18);
-        main.addView(text("仅在可信 Wi-Fi 下使用   ·   0.7.0",12,SLATE,false));
+        main.addView(text("仅在可信 Wi-Fi 下使用   ·   0.8.0",12,SLATE,false));
     }
 
     private void select(boolean high) {
@@ -227,7 +245,8 @@ public final class MainActivity extends Activity {
 
     private void connect(Discovery.Peer peer) {
         if (session!=null || !active) return;
-        paused=false;
+        paused=live=hasAudio=false;
+        voiceRoute=0;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         root.removeAllViews();
         LinearLayout page=column(); page.setBackgroundColor(INK); root.addView(page);
@@ -236,9 +255,11 @@ public final class MainActivity extends Activity {
         TextView name=text(peer.name,14,WHITE,true); single(name); title.addView(name);
         stats=text("正在连接…",11,MINT,false); single(stats); title.addView(stats);
         bar.addView(title,grow(-2));
-        bar.addView(button("全屏",MINT,0xff244353,()->setFull(true)),box(66,40));
-        space(bar,8);
-        bar.addView(button("断开",0xffffc6bb,0xff472f32,this::disconnect),box(66,40));
+        rotate=button("",MINT,0xff244353,this::rotateScreen);
+        bar.addView(rotate,box(60,40)); space(bar,6);
+        bar.addView(button("全屏",MINT,0xff244353,()->setFull(true)),box(60,40));
+        space(bar,6);
+        bar.addView(button("断开",0xffffc6bb,0xff472f32,this::disconnect),box(60,40));
         page.addView(bar,box(-1,52));
         FrameLayout frame=new FrameLayout(this);
         page.addView(frame,new LinearLayout.LayoutParams(-1,0,1));
@@ -247,45 +268,32 @@ public final class MainActivity extends Activity {
         cover=text("正在连接电脑…",16,WHITE,true); cover.setGravity(Gravity.CENTER);
         cover.setBackgroundColor(0xff0a1922); cover.setClickable(true);
         frame.addView(cover);
-        leaveFull=button("收起",MINT,0xdd244353,()->setFull(false));
-        leaveFull.setContentDescription("退出全屏");
-        leaveFull.setVisibility(View.GONE);
-        FrameLayout.LayoutParams chip = new FrameLayout.LayoutParams(dp(62),dp(40),Gravity.END|Gravity.CENTER_VERTICAL);
-        chip.setMargins(dp(6),dp(6),dp(6),dp(6));
-        frame.addView(leaveFull,chip);
-        gesture=text("轻点左键  ·  长按右键  ·  双指滚动或缩放",12,0xffb1c8d0,false);
-        gesture.setGravity(Gravity.CENTER);
-        gesture.setVisibility(landscape()?View.GONE:View.VISIBLE);
-        page.addView(gesture,box(-1,38));
-        HorizontalScrollView scroll=new HorizontalScrollView(this);
-        toolbar=scroll;
-        scroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout tools=row(); pad(tools,8,5);
-        scroll.addView(tools);
-        tool(tools,"输入",this::input);
-        tool(tools,"适应",screen::fit);
-        speaker=tool(tools,"静音",()->speaker.setText(session.toggleSound()?"开声音":"静音"));
-        speaker.setVisibility(View.GONE);
-        tool(tools,"Esc",()->session.key(27));
-        tool(tools,"回车",()->session.key(13));
-        tool(tools,"退格",()->session.key(8));
-        tool(tools,"Tab",()->session.key(9));
-        tool(tools,"复制",()->chord(67));
-        tool(tools,"粘贴",()->chord(86));
-        page.addView(scroll,box(-1,54));
-        screen.onFirstFrame=()->{ if (session != null && session.screen==screen && !paused) cover.setVisibility(View.GONE); };
         session=new Session(discovery,peer,screen,balanced,withSound,new Session.Listener() {
             void ui(Runnable work) { runOnUiThread(()->{ if (session!=null && session.screen==screen) work.run(); }); }
-            public void status(String value) { ui(()->stats.setText(value)); }
-            public void sound(boolean ok) { ui(()->speaker.setVisibility(ok?View.VISIBLE:View.GONE)); }
+            public void status(String value) { ui(()->{ stats.setText(value); if (menu.isShown()) refreshMenu(); }); }
+            public void sound(boolean ok) { ui(()->{ hasAudio=ok; refreshMenu(); }); }
+            public void cursor(int id,boolean text) { ui(()->{
+                if (id!=query || paused || !active || menu.isShown() || !hasWindowFocus()) return;
+                if (text) input(); else hideInput();
+            }); }
+            public void microphone(int route,boolean enabled,String problem) { ui(()->{
+                voiceRoute=route;
+                live=enabled;
+                refreshMenu();
+                if (!problem.isEmpty()) toast(problem);
+            }); }
             public void paused(boolean wait) { ui(()->{
                 paused=wait;
                 screen.pause(wait);
+                if (wait) hideInput();
                 cover.setText("连接已保持\n请在电脑上处理授权或返回桌面");
                 cover.setVisibility(wait?View.VISIBLE:View.GONE);
+                refreshMenu();
             }); }
             public void ended(String reason) { ui(()->{
+                hideInput();
                 session=null;
+                pendingMic=null;
                 if (dialog!=null) dialog.dismiss();
                 home();
                 if (active) {
@@ -295,7 +303,198 @@ public final class MainActivity extends Activity {
             }); }
         });
         screen.bind(session);
+        screen.onFirstFrame=()->{
+            if (session!=null && session.screen==screen && !paused) {
+                cover.setVisibility(View.GONE);
+                refreshMenu();
+            }
+        };
+        screen.onCancelClick=()->query++;
+        screen.onLeftClick=()->{
+            int id=++query;
+            // Give the foreground application time to update its cursor after mouse-up.
+            screen.postDelayed(()->{
+                if (session!=null && session.screen==screen && query==id)
+                    session.send(Session.CURSOR_QUERY,id,0,0);
+            },95);
+        };
+        LinearLayout strip=row(); inputBar=strip; pad(strip,8,2);
+        keyboard=new KeyboardBridge(this,session,this::hideInput);
+        strip.addView(keyboard,grow(40));
+        strip.addView(button("退格",WHITE,0xff244353,()->session.key(8)),box(60,40)); space(strip,5);
+        strip.addView(button("回车",MINT,0xff244353,()->session.key(13)),box(60,40)); space(strip,5);
+        strip.addView(button("收起",MINT,0xff244353,this::hideInput),box(60,40));
+        strip.setVisibility(View.GONE);
+        page.addView(strip,box(-1,44));
+        setupTools(frame,screen,peer.name);
+        setFull(true);
         session.start();
+    }
+
+    private TextView option(LinearLayout line,String title,Runnable action) {
+        TextView t=button(title,WHITE,0xff274655,()->{
+            closeMenu();
+            if (session!=null) action.run();
+        });
+        pad(t,2,0);
+        t.setTextSize(13);
+        if (line.getChildCount()>0) space(line,6);
+        line.addView(t,grow(43));
+        return t;
+    }
+
+    private void setupTools(FrameLayout frame,RemoteView screen,String name) {
+        menu=new FrameLayout(this);
+        menu.setBackgroundColor(0x52030f19);
+        menu.setOnClickListener(v->closeMenu());
+        menu.setVisibility(View.GONE);
+        frame.addView(menu);
+        ScrollView scroll=new ScrollView(this);
+        scroll.setBackground(round(0xfa122835,20)); scroll.setVerticalScrollBarEnabled(false);
+        scroll.setElevation(dp(6));
+        LinearLayout panel=column(); pad(panel,12,12);
+        scroll.addView(panel);
+        FrameLayout.LayoutParams p=new FrameLayout.LayoutParams(dp(308),-2,Gravity.END|Gravity.CENTER_VERTICAL);
+        p.setMargins(dp(8),dp(8),dp(8),dp(8));
+        menu.addView(scroll,p);
+        LinearLayout heading=row(); pad(heading,3,0);
+        TextView computer=text(name,15,WHITE,true); single(computer);
+        heading.addView(computer,grow(29));
+        info=text("",11,MINT,false); single(info); heading.addView(info);
+        panel.addView(heading); space(panel,8);
+        LinearLayout line=row(); panel.addView(line);
+        mode=option(line,"",screen::toggleMode);
+        orientation=option(line,"",this::rotateScreen);
+        expand=option(line,"",()->setFull(!full));
+        space(panel,6); line=row(); panel.addView(line);
+        type=option(line,"键盘",this::input);
+        option(line,"放大 / 还原",screen::enlarge);
+        option(line,"适应窗口",screen::fit);
+        space(panel,6); line=row(); panel.addView(line);
+        speaker=option(line,"电脑声音",()->{
+            muted=session.toggleSound();
+            toast(muted?"已静音":"已打开电脑声音");
+        });
+        mic=option(line,"麦克风",this::toggleMic);
+        space(panel,10); line=row(); panel.addView(line);
+        option(line,"Esc",()->session.key(27)); option(line,"Tab",()->session.key(9));
+        option(line,"退格",()->session.key(8)); option(line,"回车",()->session.key(13));
+        space(panel,6); line=row(); panel.addView(line);
+        option(line,"复制",()->chord(67)); option(line,"粘贴",()->chord(86));
+        TextView leave=option(line,"断开连接",this::disconnect);
+        leave.setTextColor(0xffffbbb4); buttonStyle(leave,0xff54333a);
+        space(panel,10);
+        guide=text("",12,0xffbed7de,false);
+        pad(guide,4,0); panel.addView(guide);
+
+        orb=button("•••",MINT,INK,this::openMenu);
+        orb.setContentDescription("快捷操作，拖动可移动悬浮球");
+        pad(orb,0,0); orb.setTextSize(18); orb.setElevation(dp(6));
+        frame.addView(orb,new FrameLayout.LayoutParams(dp(48),dp(48)));
+        frame.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            if (session==null || session.screen!=screen) return;
+            placeOrb();
+            int width=Math.max(1,Math.min(dp(308),r-l-dp(16)));
+            p.gravity=(orbX>.5f?Gravity.END:Gravity.START)|Gravity.CENTER_VERTICAL;
+            if (p.width!=width) { p.width=width; scroll.requestLayout(); }
+        });
+        orb.setOnTouchListener(new View.OnTouchListener(){
+            float x,y,left,top;
+            boolean drag;
+            final int slop=ViewConfiguration.get(MainActivity.this).getScaledTouchSlop();
+            public boolean onTouch(View v,MotionEvent e) {
+                float dx=e.getRawX()-x,dy=e.getRawY()-y;
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        x=e.getRawX(); y=e.getRawY(); left=v.getX(); top=v.getY(); drag=false; break;
+                    case MotionEvent.ACTION_MOVE:
+                        if (Math.hypot(dx,dy)>slop) drag=true;
+                        if (drag) {
+                            orbX=Math.max(0,Math.min(1,(left+dx-dp(8))/Math.max(1,frame.getWidth()-dp(64))));
+                            orbY=Math.max(0,Math.min(1,(top+dy-dp(8))/Math.max(1,frame.getHeight()-dp(64))));
+                            placeOrb();
+                        }
+                        break;
+                    case MotionEvent.ACTION_UP:
+                        if (drag) {
+                            orbX=orbX>.5f?1:0; placeOrb();
+                            p.gravity=(orbX>.5f?Gravity.END:Gravity.START)|Gravity.CENTER_VERTICAL;
+                            scroll.requestLayout();
+                        } else v.performClick();
+                }
+                return true;
+            }
+        });
+    }
+    private void placeOrb() {
+        View frame=(View)orb.getParent();
+        if (frame==null) return;
+        orb.setX(dp(8)+orbX*Math.max(0,frame.getWidth()-dp(64)));
+        orb.setY(dp(8)+orbY*Math.max(0,frame.getHeight()-dp(64)));
+    }
+    private void openMenu() {
+        if (session==null) return;
+        hideInput();
+        session.screen.cancelTouch();
+        refreshMenu();
+        orb.setVisibility(View.GONE);
+        menu.setVisibility(View.VISIBLE);
+    }
+    private void closeMenu() {
+        menu.setVisibility(View.GONE);
+        orb.setVisibility(View.VISIBLE);
+    }
+    private void refreshMenu() {
+        if (session==null) return;
+        boolean mouse=session.screen.mouseMode();
+        info.setText(stats.getText());
+        mode.setText(mouse?"切换触控":"虚拟鼠标");
+        guide.setText(mouse?"轻点画面定位，拖动画面平移视角。\n拖动鼠标移动指针，长按左键后可拖拽。":
+                "轻点左键，长按右键，单指拖拽。\n双指滚动或缩放，放大后双指平移。");
+        rotate.setText(landscape()?"竖屏":"横屏");
+        orientation.setText(landscape()?"转为竖屏":"转为横屏");
+        expand.setText(full?"退出全屏":"进入全屏");
+        speaker.setText(!hasAudio?"声音未连接":muted?"打开电脑声音":"静音电脑声音");
+        speaker.setEnabled(hasAudio); speaker.setAlpha(hasAudio?1f:.5f);
+        boolean ready=!paused && cover.getVisibility()==View.GONE;
+        type.setEnabled(ready);
+        mic.setEnabled(live || ready && voiceRoute!=0);
+        mic.setAlpha(mic.isEnabled()?1f:.55f);
+        mic.setText(live?"关闭麦克风":voiceRoute==1?"麦克风 · 应用":voiceRoute==2?"麦克风 · 外放":"麦克风不可用");
+        buttonStyle(mic,live?0xffa23343:0xff007663);
+        orb.setText(live?"麦":"•••");
+        GradientDrawable bg=round(live?0xffa23343:0xe6122835,24);
+        bg.setStroke(dp(2),live?0xffffb6b6:MINT);
+        orb.setTextColor(live?WHITE:MINT); orb.setBackground(bg);
+    }
+    private void rotateScreen() {
+        setRequestedOrientation(landscape()?ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT:
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    }
+    private void toggleMic() {
+        if (live) { session.microphone(false); return; }
+        if (voiceRoute==0) return;
+        Session current=session;
+        int target=voiceRoute;
+        dialog=new AlertDialog.Builder(this).setTitle(target==1?"发送麦克风到电脑应用":"在被控电脑外放麦克风")
+                .setMessage(target==1?"在被控电脑的应用里选择 CABLE Output 作为麦克风。":"电脑没有检测到 VB-CABLE。开启后，附近的人能听到你的声音，电脑声音回传会暂停。")
+                .setNegativeButton("取消",null).setPositiveButton("开启",(d,w)->{
+                    if (!active || session!=current || paused || target!=voiceRoute) return;
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED)
+                        current.microphone(true);
+                    else {
+                        pendingMic=current;
+                        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},7);
+                    }
+                }).show();
+    }
+    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] results) {
+        super.onRequestPermissionsResult(code,permissions,results);
+        if (code!=7) return;
+        Session pending=pendingMic; pendingMic=null;
+        if (pending==null || pending!=session || !active || paused || voiceRoute==0) return;
+        if (results.length>0 && results[0]==PackageManager.PERMISSION_GRANTED) pending.microphone(true);
+        else toast("未授予录音权限，麦克风保持关闭");
     }
     private void systemBars(boolean hidden) {
         int layout=View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
@@ -306,38 +505,36 @@ public final class MainActivity extends Activity {
     private void setFull(boolean value) {
         full=value;
         header.setVisibility(full?View.GONE:View.VISIBLE);
-        toolbar.setVisibility(full?View.GONE:View.VISIBLE);
-        gesture.setVisibility(full || landscape()?View.GONE:View.VISIBLE);
-        leaveFull.setVisibility(full?View.VISIBLE:View.GONE);
         systemBars(full);
-    }
-    private TextView tool(LinearLayout row,String label,Runnable action) {
-        TextView t=button(label,WHITE,0xff244353,()->{ if (session!=null && !paused) action.run(); });
-        row.addView(t,box(-2,44)); space(row,6);
-        return t;
+        refreshMenu();
     }
     private void chord(int key) {
         session.send(Session.KEY_DOWN,17,0,0); session.key(key); session.send(Session.KEY_UP,17,0,0);
     }
     private void input() {
-        EditText field=new EditText(this);
-        field.setHint("输入要发送到电脑的文字");
-        field.setMaxLines(5);
-        field.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(200)});
-        FrameLayout holder=new FrameLayout(this); pad(holder,20,10); holder.addView(field);
-        dialog=new AlertDialog.Builder(this).setTitle("发送文字").setView(holder)
-                .setNegativeButton("取消",null).setPositiveButton("发送",(d,w)->{
-                    if (session!=null && !paused) session.text(field.getText().toString());
-                }).create();
-        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
-        dialog.show();
-        field.requestFocus();
+        if (paused || session==null) return;
+        query++;
+        inputBar.setVisibility(View.VISIBLE);
+        session.screen.typing(true);
+        keyboard.showKeyboard();
+    }
+    private void hideInput() {
+        query++;
+        if (inputBar==null || inputBar.getVisibility()!=View.VISIBLE) return;
+        keyboard.hideKeyboard();
+        if (session!=null) session.screen.typing(false);
+        inputBar.setVisibility(View.GONE);
+        systemBars(full);
     }
     private void toast(String s) { Toast.makeText(this,s,Toast.LENGTH_SHORT).show(); }
     private void disconnect() {
         if (session!=null) session.finish("已断开连接");
     }
     @Override public void onBackPressed() {
-        if (full) setFull(false); else if (session!=null) disconnect(); else super.onBackPressed();
+        if (session==null) super.onBackPressed();
+        else if (inputBar.isShown()) hideInput();
+        else if (menu.isShown()) closeMenu();
+        else if (full) setFull(false);
+        else disconnect();
     }
 }

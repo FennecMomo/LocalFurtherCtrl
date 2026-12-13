@@ -19,6 +19,24 @@ internal sealed class RemoteInput(bool game) : IDisposable
     }
 
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, ref Input input, int size);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CursorInfo
+    {
+        public int Size, Flags;
+        public nint Handle;
+        public Point Position;
+    }
+    [DllImport("user32.dll")] private static extern bool GetCursorInfo(ref CursorInfo info);
+    [DllImport("user32.dll", EntryPoint = "LoadCursorW")] private static extern nint LoadCursor(nint module, nint id);
+    private static readonly nint IBeam = LoadCursor(0, 32513);
+
+    // Only the cursor shape is reported. No window contents or selected text.
+    public static bool IsTextCursor()
+    {
+        var info = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
+        return GetCursorInfo(ref info) && IBeam != 0 && info.Handle == IBeam && (info.Flags & 1) != 0;
+    }
+
     private readonly Dictionary<int, int> _keys = [];
     private readonly HashSet<int> _buttons = [];
 

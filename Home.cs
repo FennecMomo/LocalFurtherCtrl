@@ -206,7 +206,8 @@ internal sealed partial class Home : Form
                     if (blocked) Status("Windows 未接收远程键鼠输入，请检查两边程序的权限等级。", true);
                     else Status(caption);
                 });
-                await Sessions.Host(link, cancel.Token, inputState: inputState, share: share);
+                await using var voice = new RemoteVoice(link.Video, true, sound, s => Status(s), cancel.Token);
+                await Sessions.Host(link, cancel.Token, inputState: inputState, share: share, voice: voice);
             }
             else
             {

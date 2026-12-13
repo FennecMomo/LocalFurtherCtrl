@@ -13,11 +13,15 @@ import javax.net.ssl.*;
 
 final class Session {
     static final int MOVE=5, DOWN=6, UP=7, WHEEL=8, KEY_DOWN=9, KEY_UP=10, RELEASE=11, TEXT=21;
-    private static final int START=1, PING=2, PONG=3, PRESENTED=4, USE_DESKTOP=12, INPUT_STATE=18, DESKTOP_PAUSED=20;
+    static final int CURSOR_QUERY=22;
+    private static final int START=1, PING=2, PONG=3, PRESENTED=4, USE_DESKTOP=12, INPUT_STATE=18, DESKTOP_PAUSED=20,
+            CURSOR_REPLY=23, VOICE_INFO=24;
     interface Listener {
         void status(String text);
         void paused(boolean paused);
         void sound(boolean available);
+        void cursor(int request,boolean text);
+        void microphone(int route,boolean enabled,String problem);
         void ended(String reason);
     }
 
@@ -35,6 +39,8 @@ final class Session {
     private volatile int ping;
     private volatile boolean muted, paused, ready;
     private SSLSocket audio;
+    private volatile Microphone mic;
+    private volatile int voiceRoute, errors;
 
     Session(Discovery discovery, Discovery.Peer peer, RemoteView screen, boolean balanced, boolean sound, Listener listener) {
         this.discovery = discovery;
@@ -64,6 +70,8 @@ final class Session {
             if (audio != null) audio.setSoTimeout(0);
             listener.sound(withSound);
             output.write(message(START, balanced ? 1 : 0, 1, 1));
+            mic=new Microphone(video.getOutputStream(),problem->listener.microphone(voiceRoute,false,problem));
+            post(VOICE_INFO,0,0,0);
             tasks.execute(() -> write(output));
             tasks.scheduleAtFixedRate(() -> post(PING, (int)SystemClock.elapsedRealtime(),0,0), 0,1,TimeUnit.SECONDS);
             tasks.execute(() -> frames(video));
@@ -74,7 +82,16 @@ final class Session {
                 input.readFully(data);
                 int op = reply.getInt(0), a = reply.getInt(4);
                 if (op == PONG) ping = (int)SystemClock.elapsedRealtime() - a;
-                if (op == DESKTOP_PAUSED) { paused = a != 0; listener.paused(paused); }
+                if (op == DESKTOP_PAUSED) { paused = a != 0; if (paused) microphone(false); listener.paused(paused); }
+                if (op == CURSOR_REPLY && !paused) listener.cursor(a,reply.getInt(8)==1);
+                if (op == VOICE_INFO) {
+                    int failed=reply.getInt(8);
+                    boolean error=failed!=errors;
+                    if (error || a!=voiceRoute) mic.set(false);
+                    voiceRoute=a;
+                    errors=failed;
+                    listener.microphone(a,mic.enabled(),error?"电脑接收语音失败，请检查输出设备":"");
+                }
                 if (op == INPUT_STATE && a != 0) listener.status("电脑未接收输入，请检查权限");
             }
         } catch (Exception e) {
@@ -143,10 +160,22 @@ final class Session {
         send(KEY_UP,code,0,0);
     }
     void text(String value) {
+        if (!ready || paused || stopped.get()) return;
+        // Batch committed text to keep large IME commits from flooding the control queue.
+        ByteArrayOutputStream out=new ByteArrayOutputStream();
         value.codePoints().forEach(cp -> {
-            if (cp == '\n') key(13);
-            else if (cp > 31) send(TEXT,cp,0,0);
+            if (cp=='\n' || cp=='\t') {
+                int key=cp=='\n'?13:9;
+                out.write(message(KEY_DOWN,key,0,0),0,16); out.write(message(KEY_UP,key,0,0),0,16);
+            } else if (cp>31) out.write(message(TEXT,cp,0,0),0,16);
         });
+        if (out.size()>0 && !messages.offer(out.toByteArray())) finish("网络拥堵，请重新连接");
+    }
+    void microphone(boolean enabled) {
+        Microphone current=mic;
+        if (current==null || (enabled && (stopped.get() || !ready || paused || voiceRoute==0))) return;
+        current.set(enabled);
+        listener.microphone(voiceRoute,current.enabled(),"");
     }
 
     boolean toggleSound() {
@@ -193,6 +222,7 @@ final class Session {
 
     void finish(String reason) {
         if (!stopped.compareAndSet(false,true)) return;
+        if (mic!=null) mic.close();
         tasks.shutdownNow();
         new Thread(() -> {
             for (Socket s : sockets) try { s.close(); } catch (IOException ignored) { }

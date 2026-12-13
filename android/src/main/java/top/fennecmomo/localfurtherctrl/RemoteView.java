@@ -20,10 +20,15 @@ final class RemoteView extends FrameLayout {
     private volatile boolean shown;
     private boolean enabled, drag, multi, right, tap;
     private float zoom=1, panX, panY, downX, downY, lastX, lastY, distance, scroll;
-    private float savedZoom;
+    private float savedZoom, pinchZoom;
     private Session session;
     private final Pointer pointer;
-    Runnable onFirstFrame;
+    Runnable onFirstFrame, onLeftClick, onCancelClick;
+    private boolean mouseMode=true, typing;
+    private float savedX,savedY;
+    private float baseWidth, baseHeight;
+    private int held;
+    final MousePad pad;
 
     RemoteView(Context ctx) {
         super(ctx);
@@ -45,12 +50,15 @@ final class RemoteView extends FrameLayout {
         content.addView(image,new LayoutParams(-1,-1));
         pointer = new Pointer(ctx);
         addView(pointer,new LayoutParams(-1,-1));
+        pad = new MousePad(ctx,this);
+        addView(pad,new LayoutParams(Math.round(138*density),Math.round(130*density)));
     }
 
     void bind(Session s) { session = s; }
     void pause(boolean paused) {
         cancelTouch();
         enabled = shown && !paused;
+        pad.setEnabled(enabled);
     }
     void sizeVideo(int w,int h) {
         post(() -> { width = w; height = h; fit(); });
@@ -89,24 +97,83 @@ final class RemoteView extends FrameLayout {
     }
 
     protected void onSizeChanged(int w,int h,int oldW,int oldH) {
-        // The new layout has to finish before changing the child viewport.
-        post(this::fit);
+        post(() -> {
+            // Preserve the focal point when the IME consumes part of the screen.
+            if (typing) focusText();
+            else if (oldW==w && oldH>0) {
+                float previousWidth=baseWidth, previousHeight=baseHeight;
+                if (!layoutImage()) return;
+                if (previousWidth>0 && previousHeight>0) {
+                    panX*=baseWidth/previousWidth;
+                    panY*=baseHeight/previousHeight;
+                }
+                adjust();
+            } else fit();
+            pad.place();
+        });
     }
-    void fit() {
-        if (width == 0 || getWidth() == 0 || getHeight() == 0) return;
+    void typing(boolean value) {
+        if (typing==value) return;
+        typing=value;
+        if (value) {
+            savedX=panX/Math.max(1,baseWidth);
+            savedY=panY/Math.max(1,baseHeight);
+            savedZoom=zoom;
+            pad.setVisibility(GONE);
+            focusText();
+        } else {
+            pad.setVisibility(mouseMode?VISIBLE:GONE);
+            zoom=savedZoom;
+            panX=savedX*baseWidth;
+            panY=savedY*baseHeight;
+            adjust();
+        }
+    }
+    private void focusText() {
+        if (!layoutImage()) return;
+        // In landscape, keep the input target readable instead of fitting the
+        // entire desktop into the thin strip left above the soft keyboard.
+        zoom=Math.max(savedZoom,Math.min(5f,getWidth()/baseWidth));
+        panX=(.5f-pointer.px)*baseWidth*zoom;
+        panY=(.5f-pointer.py)*baseHeight*zoom;
+        adjust();
+    }
+    private boolean layoutImage() {
+        if (width==0 || getWidth()==0 || getHeight()==0) return false;
         cancelTouch();
         float ratio = Math.min((float)getWidth()/width,(float)getHeight()/height);
-        content.setLayoutParams(new LayoutParams(Math.round(width*ratio),Math.round(height*ratio),Gravity.CENTER));
+        baseWidth=Math.max(1,Math.round(width*ratio));
+        baseHeight=Math.max(1,Math.round(height*ratio));
+        content.setLayoutParams(new LayoutParams((int)baseWidth,(int)baseHeight,Gravity.CENTER));
+        return true;
+    }
+    void fit() {
+        if (!layoutImage()) return;
         zoom=1;
         panX=panY=0;
+        adjust();
+    }
+    boolean mouseMode() { return mouseMode; }
+    void toggleMode() {
+        cancelTouch();
+        mouseMode=!mouseMode;
+        pad.setVisibility(mouseMode?VISIBLE:GONE);
+        if (mouseMode) pad.post(pad::place);
+        pointer.invalidate();
+    }
+    void enlarge() {
+        if (zoom>=1.5f) { fit(); return; }
+        zoom=2;
+        panX=(.5f-pointer.px)*baseWidth*zoom;
+        panY=(.5f-pointer.py)*baseHeight*zoom;
         adjust();
     }
     private static float bound(float value, float max) {
         return Math.max(-max,Math.min(max,value));
     }
     private void adjust() {
-        panX = bound(panX, Math.max(0,(content.getWidth()*zoom-getWidth())/2f));
-        panY = bound(panY, Math.max(0,(content.getHeight()*zoom-getHeight())/2f));
+        panX = bound(panX, Math.max(0,(baseWidth*zoom-getWidth())/2f));
+        panY = bound(panY, Math.max(0,(baseHeight*zoom-getHeight())/2f));
         content.setScaleX(zoom);
         content.setScaleY(zoom);
         content.setTranslationX(panX);
@@ -118,12 +185,25 @@ final class RemoteView extends FrameLayout {
 
     private final class Pointer extends View {
         final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG);
-        float px = -1, py;
+        float px = .5f, py = .5f;
         Pointer(Context c) { super(c); }
         protected void onDraw(Canvas c) {
             if (px < 0) return;
-            float x = getWidth()/2f+panX+(px-.5f)*content.getWidth()*zoom;
-            float y = getHeight()/2f+panY+(py-.5f)*content.getHeight()*zoom;
+            float x = getWidth()/2f+panX+(px-.5f)*baseWidth*zoom;
+            float y = getHeight()/2f+panY+(py-.5f)*baseHeight*zoom;
+            if (mouseMode) {
+                c.translate(x,y); c.scale(density,density);
+                Path arrow = new Path();
+                arrow.moveTo(0,0); arrow.lineTo(2,20); arrow.lineTo(6.5f,15);
+                arrow.lineTo(10,22); arrow.lineTo(14,20); arrow.lineTo(10.5f,13);
+                arrow.lineTo(17,13); arrow.close();
+                pen.setStrokeJoin(Paint.Join.ROUND);
+                pen.setStyle(Paint.Style.FILL_AND_STROKE); pen.setStrokeWidth(3);
+                pen.setColor(0xff092332); c.drawPath(arrow,pen);
+                pen.setStyle(Paint.Style.FILL);
+                pen.setColor(held!=0?0xffffc681:0xff80f6db); c.drawPath(arrow,pen);
+                return;
+            }
             pen.setStyle(Paint.Style.STROKE);
             pen.setColor(0xaa102431);
             pen.setStrokeWidth(3*density);
@@ -138,7 +218,35 @@ final class RemoteView extends FrameLayout {
         pointer.px = Math.max(0,Math.min(1,u(x)));
         pointer.py = Math.max(0,Math.min(1,v(y)));
         pointer.invalidate();
+        atPointer(op,value);
+    }
+    private void atPointer(int op,int value) {
         session.send(op,Math.round(pointer.px*65535),Math.round(pointer.py*65535),value);
+    }
+    void moveBy(float dx,float dy) {
+        if (!enabled || baseWidth==0) return;
+        pointer.px=Math.max(0,Math.min(1,pointer.px+1.45f*dx/(baseWidth*zoom)));
+        pointer.py=Math.max(0,Math.min(1,pointer.py+1.45f*dy/(baseHeight*zoom)));
+        float x=panX+(pointer.px-.5f)*baseWidth*zoom;
+        float y=panY+(pointer.py-.5f)*baseHeight*zoom;
+        panX+=bound(x,Math.max(0,getWidth()/2f-22*density))-x;
+        panY+=bound(y,Math.max(0,getHeight()/2f-22*density))-y;
+        adjust();
+        atPointer(Session.MOVE,0);
+    }
+    void press(int button) {
+        if (!enabled || held!=0) return;
+        onCancelClick.run();
+        held=button;
+        atPointer(Session.DOWN,button);
+        pointer.invalidate();
+    }
+    void releaseButton(boolean click) {
+        if (held==0) return;
+        atPointer(Session.UP,held);
+        if (held==1 && click) onLeftClick.run();
+        held=0;
+        pointer.invalidate();
     }
     private final Runnable hold = () -> {
         if (!tap || !enabled) return;
@@ -149,7 +257,9 @@ final class RemoteView extends FrameLayout {
     };
     void cancelTouch() {
         removeCallbacks(hold);
-        if (session != null && drag) session.release();
+        pad.reset();
+        releaseButton(false);
+        if (session != null && drag && !mouseMode) session.release();
         drag=multi=tap=right=false;
     }
     public boolean onTouchEvent(MotionEvent e) {
@@ -160,21 +270,27 @@ final class RemoteView extends FrameLayout {
             cancelTouch();
             downX=x; downY=y;
             tap = u(x)>=0 && u(x)<=1 && v(y)>=0 && v(y)<=1;
-            if (tap) postDelayed(hold, ViewConfiguration.getLongPressTimeout());
+            lastX=x; lastY=y;
+            onCancelClick.run();
+            if (tap && !mouseMode) postDelayed(hold, ViewConfiguration.getLongPressTimeout());
         } else if (action==MotionEvent.ACTION_POINTER_DOWN && e.getPointerCount()==2) {
             cancelTouch();
             multi=true;
             lastX=(e.getX(1)+x)/2; lastY=(e.getY(1)+y)/2;
             distance=Math.max(1,(float)Math.hypot(x-e.getX(1),y-e.getY(1)));
-            savedZoom=zoom;
+            pinchZoom=zoom;
             scroll=0;
         } else if (action==MotionEvent.ACTION_MOVE && multi && e.getPointerCount()==2) {
             float cx=(e.getX(1)+x)/2, cy=(e.getY(1)+y)/2;
-            float next=Math.max(1, Math.min(5,savedZoom*(float)Math.hypot(x-e.getX(1),y-e.getY(1))/distance));
-            if (zoom==1 && next<1.08f && savedZoom==1) {
+            float next=Math.max(1, Math.min(5,pinchZoom*(float)Math.hypot(x-e.getX(1),y-e.getY(1))/distance));
+            if (zoom==1 && next<1.08f && pinchZoom==1) {
                 scroll+=cy-lastY;
                 int steps=(int)(scroll/(22*density));
-                if (steps!=0) { mouse(Session.WHEEL,cx,cy,steps*120); scroll-=steps*22*density; }
+                if (steps!=0) {
+                    if (mouseMode) atPointer(Session.WHEEL,steps*120);
+                    else mouse(Session.WHEEL,cx,cy,steps*120);
+                    scroll-=steps*22*density;
+                }
             } else {
                 panX=cx-getWidth()/2f-(lastX-getWidth()/2f-panX)*next/zoom;
                 panY=cy-getHeight()/2f-(lastY-getHeight()/2f-panY)*next/zoom;
@@ -182,6 +298,13 @@ final class RemoteView extends FrameLayout {
                 adjust();
             }
             lastX=cx; lastY=cy;
+        } else if (action==MotionEvent.ACTION_MOVE && mouseMode && !multi) {
+            if (drag || Math.hypot(x-downX,y-downY)>slop) {
+                drag=true;
+                panX+=x-lastX; panY+=y-lastY;
+                adjust();
+            }
+            lastX=x; lastY=y;
         } else if (action==MotionEvent.ACTION_MOVE && tap && !multi && !right) {
             if (!drag && Math.hypot(x-downX,y-downY)>slop) {
                 removeCallbacks(hold);
@@ -191,8 +314,17 @@ final class RemoteView extends FrameLayout {
             if (drag) mouse(Session.MOVE,x,y,0);
         } else if (action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_CANCEL) {
             if (action==MotionEvent.ACTION_UP && tap && !multi && !right) {
-                if (!drag) mouse(Session.DOWN,x,y,1);
-                mouse(Session.UP,x,y,1);
+                if (mouseMode) {
+                    if (!drag && typing) {
+                        mouse(Session.DOWN,x,y,1);
+                        mouse(Session.UP,x,y,1);
+                        onLeftClick.run();
+                    } else if (!drag) mouse(Session.MOVE,x,y,0);
+                } else {
+                    if (!drag) mouse(Session.DOWN,x,y,1);
+                    mouse(Session.UP,x,y,1);
+                    if (!drag) onLeftClick.run();
+                }
                 drag=false;
             }
             cancelTouch();

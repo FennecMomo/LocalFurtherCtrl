@@ -14,6 +14,7 @@ internal sealed class QuickBubble : Control
     public bool MenuOpen => _menu.Visible;
     public bool Routing { get; set; }
     public bool Muted { get; set; }
+    public bool Speaking { get; set; }
 
     public QuickBubble(ContextMenuStrip menu)
     {
@@ -55,6 +56,11 @@ internal sealed class QuickBubble : Control
         g.FillEllipse(fill, 0, 0, 44, 44);
         g.DrawEllipse(rim, 1.7f, 1.7f, 40.6f, 40.6f);
         for (int x = 13; x <= 31; x += 9) g.FillEllipse(Brushes.White, x - 2.4f, 19.6f, 4.8f, 4.8f);
+        if (Speaking)
+        {
+            using var live = new SolidBrush(Color.FromArgb(255, 104, 100));
+            g.FillEllipse(live, 18, 7, 8, 8);
+        }
         if (Muted)
         {
             using var marker = new Pen(Color.FromArgb(255, 198, 129), 2.3f) { StartCap = LineCap.Round, EndCap = LineCap.Round };

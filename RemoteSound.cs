@@ -36,9 +36,9 @@ internal static class SoundPacket
 internal sealed class RemoteSound : IAsyncDisposable
 {
     [DllImport("LfcSound")] private static extern nint OpenSound(int playbackRate, out int actualRate);
-    [DllImport("LfcSound")] private static extern void CloseSound(nint endpoint);
-    [DllImport("LfcSound")] private static extern int ReadSound(nint endpoint, [Out] byte[] samples, int maxFrames);
-    [DllImport("LfcSound")] private static extern unsafe int WriteSound(nint endpoint, byte* samples, int frames);
+    [DllImport("LfcSound")] internal static extern void CloseSound(nint endpoint);
+    [DllImport("LfcSound")] internal static extern int ReadSound(nint endpoint, [Out] byte[] samples, int maxFrames);
+    [DllImport("LfcSound")] internal static extern unsafe int WriteSound(nint endpoint, byte* samples, int frames);
 
     private readonly Stream _stream;
     private readonly bool _host;
@@ -53,6 +53,8 @@ internal sealed class RemoteSound : IAsyncDisposable
     private readonly Channel<byte> _changes = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
         { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
 
+    // A voice sent to the default speakers would otherwise be looped straight back.
+    public volatile bool Talking;
     public bool Available => !_ct.IsCancellationRequested;
     public bool Enabled => Available && _enabled;
 
@@ -137,7 +139,7 @@ internal sealed class RemoteSound : IAsyncDisposable
     private async Task SendAudio()
     {
         await foreach (var packet in _blocks.Reader.ReadAllAsync(_ct))
-            if (_enabled) await _stream.WriteAsync(packet, _ct);
+            if (_enabled && !Talking) await _stream.WriteAsync(packet, _ct);
     }
 
     // The WASAPI client and its COM references stay on this thread even
@@ -148,13 +150,13 @@ internal sealed class RemoteSound : IAsyncDisposable
         bool unavailable = false;
         while (!_ct.IsCancellationRequested)
         {
-            if (!_enabled) { _ct.WaitHandle.WaitOne(40); continue; }
+            if (!_enabled || Talking) { _ct.WaitHandle.WaitOne(40); continue; }
             nint input = OpenSound(0, out int rate);
             if (input != 0)
             {
                 try
                 {
-                    while (_enabled && !_ct.IsCancellationRequested)
+                    while (_enabled && !Talking && !_ct.IsCancellationRequested)
                     {
                         int frames = ReadSound(input, samples, samples.Length / 4);
                         if (frames < 0) break;
@@ -166,7 +168,7 @@ internal sealed class RemoteSound : IAsyncDisposable
                 }
                 finally { CloseSound(input); }
             }
-            if (!_enabled || _ct.IsCancellationRequested) continue;
+            if (!_enabled || Talking || _ct.IsCancellationRequested) continue;
             if (!unavailable) Report("系统声音暂时不可用，正在重试。");
             unavailable = true;
             _blocks.Writer.TryWrite(SoundPacket.Encode(0, []));
