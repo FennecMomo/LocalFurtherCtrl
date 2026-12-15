@@ -41,6 +41,8 @@ if ($LASTEXITCODE -or !$info[0].StartsWith("package: name='top.fennecmomo.localf
     !$info[0].Contains("versionName='$version'")) { throw 'Wrong Android package or version.' }
 if (!$Publish) { Write-Host 'Local checks passed. No upload requested.'; return }
 
+$checker = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $Client).Path) 'check-update.mjs'
+if (!(Test-Path -LiteralPath $checker -PathType Leaf)) { throw 'Update fennec-share-upload to include check-update.mjs.' }
 $env:FENNEC_BASE_URL = $site
 if (!$env:FENNEC_TOKEN_FILE -or !(Test-Path -LiteralPath $env:FENNEC_TOKEN_FILE -PathType Leaf)) {
     throw 'Set FENNEC_TOKEN_FILE to the local publisher token file.'
@@ -63,19 +65,26 @@ function Set-ShareProject($Command, $Fields) {
     } finally { Remove-Item -LiteralPath $temp }
 }
 function Get-StableRelease($Platform) {
-    $records = (Invoke-Publisher update-status --slug $slug).releases
-    foreach ($r in $records) {
+    $status = Invoke-Publisher update-status --slug $slug
+    if ($null -eq $status.releases) { throw 'Cannot read update history.' }
+    $match = $null
+    foreach ($r in $status.releases) {
         if ($r.platform -ne $Platform -or $r.channel -ne 'stable') { continue }
         if ([version]$r.version -gt [version]$version) { throw "Newer release already exists for $Platform." }
         if ($r.version -eq $version) {
-            if ($r.full.sha256 -ne $hash[$Platform] -or $r.hidden) { throw "Conflicting release for $Platform." }
-            return $r
+            if ($r.full.sha256 -cne $hash[$Platform] -or $r.full.size -ne (Get-Item $files[$Platform]).Length -or
+                $r.hidden -or !$r.id -or $r.state -notin 'ready','building') {
+                throw "Check existing $Platform release $($r.id) ($($r.state)). Do not overwrite this version."
+            }
+            $match = $r
         }
     }
+    return $match
 }
 
 $schema = Invoke-Publisher schema
-if ($schema.services.patchAlgorithm -ne 'fad1' -or $schema.chunkUploads.kinds -notcontains 'update') {
+if ($schema.services.patchAlgorithm -ne 'fad1' -or $schema.chunkUploads.kinds -notcontains 'update' -or
+    $schema.services.updateRelay.offer -ne 'POST /api/relay/update') {
     throw 'Unsupported update service.'
 }
 $policy = (Invoke-Publisher capabilities).token
@@ -102,8 +111,11 @@ if (!$project -and $FirstRelease) {
 if ($project.slug -ne $slug -or $project.title -cne 'LocalFurtherCtrl' -or (!$project.published -and !$FirstRelease)) {
     throw 'Check the project identity and publication status.'
 }
+# Detect conflicts on either platform before changing a public stable channel.
+$records = @{}
+foreach ($platform in $files.Keys) { $records[$platform] = Get-StableRelease $platform }
 foreach ($platform in $files.Keys) {
-    $record = Get-StableRelease $platform
+    $record = $records[$platform]
     if (!$record) {
         Invoke-Publisher update --slug $slug --file $files[$platform] --platform $platform --channel stable --version $version | Out-Null
         $record = Get-StableRelease $platform
@@ -113,17 +125,28 @@ foreach ($platform in $files.Keys) {
         Start-Sleep -Seconds 2
         $record = Get-StableRelease $platform
     }
-    if ($record.state -ne 'ready') { throw "Check $platform update status before continuing." }
-    Write-Host "$platform ready ($($record.deltaStatus))"
+    if ($record.state -ne 'ready') {
+        throw "Check $platform record $($record.id) state $($record.state) and the upload task printed above. Do not resubmit."
+    }
+    $records[$platform] = $record
+    Write-Host "$platform ready id=$($record.id) delta=$($record.deltaStatus)"
 }
 if (!$project.published -and $FirstRelease) { Set-ShareProject patch @{ published = $true } }
 if (!(Invoke-Publisher get --slug $slug).project.published) { throw 'Project is not public.' }
 foreach ($platform in $files.Keys) {
     $m = Invoke-RestMethod "$site/api/updates/$slug/$platform/stable/latest.json" -MaximumRedirection 0
-    if ($m.project -ne $slug -or $m.platform -ne $platform -or $m.channel -ne 'stable' -or $m.version -ne $version -or
-        $m.full.sha256 -ne $hash[$platform] -or $m.full.url -notmatch "^/api/updates/$slug/releases/[\w-]+/full$") {
+    $record = $records[$platform]
+    if ($m.schemaVersion -ne 1 -or $m.project -cne $slug -or $m.platform -cne $platform -or
+        $m.channel -cne 'stable' -or $m.version -cne $version -or $m.full.size -ne (Get-Item $files[$platform]).Length -or
+        $m.full.sha256 -cne $hash[$platform] -or $record.id -notmatch '^[A-Za-z0-9_-]{1,96}$' -or
+        $m.full.url -cne "/api/updates/$slug/releases/$($record.id)/full") {
         throw "Check public $platform manifest."
     }
+    $report = & node $checker $slug $platform stable $files[$platform] | ConvertFrom-Json
+    if ($LASTEXITCODE -or !$report.localFullVerified -or $report.version -cne $version) {
+        throw "Share client check failed for $platform."
+    }
+    Write-Host "$platform $version patches=$($report.patches.Count) relayOnline=$($report.relayOnline)"
     $temp = [IO.Path]::GetTempFileName()
     try {
         Invoke-WebRequest "$site$($m.full.url)" -OutFile $temp -MaximumRedirection 0

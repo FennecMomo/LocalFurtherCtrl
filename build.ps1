@@ -28,8 +28,14 @@ try {
         }
     }
     if (!(Test-Path -LiteralPath "$Output/SkiaSharp-NOTICES.txt")) { throw 'Missing notices.' }
+    $wv = ([xml](Get-Content LocalFurtherCtrl.csproj -Raw)).Project.ItemGroup.PackageReference |
+        Where-Object Include -eq 'Microsoft.Web.WebView2'
+    $sdk = $packages | ForEach-Object { Join-Path $_ "microsoft.web.webview2/$($wv.Version)" } |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (!$sdk) { throw 'Missing WebView2 SDK notices.' }
+    Get-Content -LiteralPath "$sdk/LICENSE.txt","$sdk/NOTICE.txt" | Set-Content "$Output/WebView2-NOTICES.txt" -Encoding utf8
     Copy-Item -LiteralPath 'README.md','LICENSE' -Destination $Output
-    $files = 'LocalFurtherCtrl.exe','README.md','LICENSE','THIRD-PARTY.txt','SkiaSharp-NOTICES.txt' | ForEach-Object { Join-Path $Output $_ }
+    $files = 'LocalFurtherCtrl.exe','README.md','LICENSE','THIRD-PARTY.txt','SkiaSharp-NOTICES.txt','WebView2-NOTICES.txt' | ForEach-Object { Join-Path $Output $_ }
     Compress-Archive -LiteralPath $files -DestinationPath "$Output/LocalFurtherCtrl-win-x64.zip" -CompressionLevel NoCompression -Force
     Get-ChildItem -LiteralPath $Output
 } finally {

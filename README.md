@@ -15,7 +15,7 @@
 
 已有便携包时，解压后直接运行 `LocalFurtherCtrl.exe`。如果你从 GitHub 下载了源码，请先按[构建说明](#从源码构建)生成便携包。仓库不跟踪 `dist/` 下的二进制文件。
 
-1. **两台电脑都启动 0.9.0。** 双击程序后，在各自电脑上确认 Windows 管理员授权。取消授权会退出本次启动。0.6.0 之前的版本使用旧协议，不会出现在设备列表中。
+1. **两台电脑都启动同一版本的程序。** 双击程序后，在各自电脑上确认 Windows 管理员授权。取消授权会退出本次启动。0.6.0 之前的版本使用旧协议，不会出现在设备列表中。
 2. **核对左侧网卡和本机地址。** 两台电脑需要位于同一 IPv4 子网。被控电脑保持「允许局域网接入」。
 3. **选择要共享的内容。** 文字和图片、文件拖放、被控端声音默认勾选，每项都需要两端同时开启。点击连接前可分别关闭。
 4. **双击「可连接」的设备。** 也可以用方向键选择后按 Enter。远控画面获得焦点并显示首帧后，完全控制自动生效。第一次使用建议选「均衡」。
@@ -27,9 +27,9 @@
 
 ## 启动更新
 
-**0.8.0 及更早版本需要手动升级一次。** Windows 从托盘退出旧版，把 0.9.0 便携包解压到可写目录并启动。安卓用相同签名的 0.9.0 APK 直接覆盖安装。两端都从 0.9.0 开始支持自动更新。
+**0.8.0 及更早版本需要手动升级一次。** Windows 从托盘退出旧版，把新版便携包解压到可写目录并启动。安卓用相同签名的新版 APK 直接覆盖安装。两端都从 0.9.0 开始支持自动更新。
 
-Windows 每次启动、安卓打开或从后台回到前台时，会先通过 HTTPS 检查 `share.fennecmomo.top` 上的 `localfurtherctrl` 稳定版。Share 只提供更新清单、补丁和安装包，远控画面、声音和输入仍在局域网内直传。
+Windows 每次启动、安卓打开或从后台回到前台时，会先通过 HTTPS 检查 `share.fennecmomo.top` 上的 `localfurtherctrl` 稳定版。应用只从 Share 获取更新，GitHub Releases 不参与自动更新。远控画面、声音和输入仍在局域网内直传。
 
 - **未发现新版** 时，即使暂时连不上 Share 也能进入设备列表。
 - **已发现新版** 时会记住需要安装的版本，自动下载并校验。安装完成前不能接入或发起远控，断网、取消安装或重开程序也不会跳过更新。下载中断后点「重试」可继续。
@@ -37,9 +37,13 @@ Windows 每次启动、安卓打开或从后台回到前台时，会先通过 HT
 - **安卓** 首次更新可能需要在系统设置中为本应用允许安装，再在系统安装窗口确认。安装后如返回桌面，请重新打开应用。
 - **差分下载** 需要当前文件的版本和哈希都符合补丁要求。没有可用补丁或合并失败时会自动下载完整包。跨版本升级也可以直接用完整包。
 
+**从 0.9.1 开始**，下载完整包和差分补丁时，应用先通过 Share 与更新镜像协商 WebRTC 直连。连接双方可能获知对方的 IP 地址。Windows 使用系统的 WebView2 运行时，安卓自带 WebRTC 库。缺少运行时、镜像离线、缺包、超时或传输中断时，应用会自动从同一份清单中的 Share HTTPS 地址续传。下载完成后核对长度和 SHA-256，再验证安装包签名。取消更新会停止本次下载和重试。
+
+已经安装 0.9.0 的设备仍通过原有 HTTPS 流程升级。安装支持镜像的版本后，下一次更新才会尝试直连。
+
 ## 安卓手机
 
-电脑运行 0.9.0 并允许接入，手机安装 `LocalFurtherCtrl-0.9.0-android.apk`，连接同一局域网的 Wi-Fi。电脑可以使用网线。在手机上选择「流畅」或「均衡」，点击电脑名称即可连接。播放电脑系统声音需两端都开启。连接后默认全屏并显示虚拟鼠标。点击屏幕边缘的 **•••** 悬浮球打开菜单，拖动可换边和调整高度。
+电脑启动程序并允许接入，手机安装同版本的 `LocalFurtherCtrl-<版本号>-android.apk`，连接同一局域网的 Wi-Fi。电脑可以使用网线。在手机上选择「流畅」或「均衡」，点击电脑名称即可连接。播放电脑系统声音需两端都开启。连接后默认全屏并显示虚拟鼠标。点击屏幕边缘的 **•••** 悬浮球打开菜单，拖动可换边和调整高度。
 
 | 想做什么 | 在手机上的操作 |
 | --- | --- |
@@ -72,19 +76,19 @@ Windows 主页和远控窗口右上角的 **×** 都会收起到系统托盘，�
 ```powershell
 git clone https://github.com/FennecMomo/LocalFurtherCtrl.git
 Set-Location LocalFurtherCtrl
-pwsh -NoProfile -File .\build.ps1 -Output dist/0.9.0
+pwsh -NoProfile -File .\build.ps1 -Output dist/0.9.1
 ```
 
 构建脚本先编译原生模块，再发布自包含的 WinForms 程序。首次构建需要还原 NuGet 依赖，运行便携版无需单独安装 .NET。
 
 | 构建产物 | 用途 |
 | --- | --- |
-| `dist/0.9.0/LocalFurtherCtrl.exe` | 本机直接运行 |
-| `dist/0.9.0/LocalFurtherCtrl-win-x64.zip` | 复制到另一台电脑，包含程序、使用说明、许可证和第三方声明 |
+| `dist/0.9.1/LocalFurtherCtrl.exe` | 本机直接运行 |
+| `dist/0.9.1/LocalFurtherCtrl-win-x64.zip` | 复制到另一台电脑，包含程序、使用说明、许可证和第三方声明 |
 
 仅编译 C++ 模块时可加 `-NativeOnly`。仅运行 `dotnet build` 不会编译这些模块。缺少原生库时，硬件采集和显示、声音或资源管理器拖放可能不可用。
 
-安卓工程位于 `android/`。使用 JDK 17，配置 `ANDROID_HOME` 指向包含 Android SDK Platform 35 和 Build Tools 34.0.0 的 SDK，在仓库根目录运行以下命令。
+安卓工程位于 `android/`。首次构建需从 Maven Central 下载 WebRTC 依赖。使用 JDK 17，配置 `ANDROID_HOME` 指向包含 Android SDK Platform 35 和 Build Tools 34.0.0 的 SDK，在仓库根目录运行以下命令。
 
 ```powershell
 .\android\gradlew.bat -p android assembleDebug
@@ -97,15 +101,19 @@ pwsh -NoProfile -File .\build.ps1 -Output dist/0.9.0
 使用三段式版本号，同时更新 `LocalFurtherCtrl.csproj` 和 `android/build.gradle`，并递增安卓 `versionCode`。以下命令仅供持有发布密钥的维护者使用。Windows 的更新签名由程序自己校验，不等同于 Authenticode。构建脚本从当前用户的 `.android/LocalFurtherCtrl` 读取发布证书和本机保护的口令。签名密钥与 Share 发布令牌都不随程序分发。
 
 ```powershell
-pwsh -NoProfile -File .\build.ps1 -Output dist/0.9.0 -SignUpdate
+pwsh -NoProfile -File .\build.ps1 -Output dist/0.9.1 -SignUpdate
 .\android\gradlew.bat -p android assembleRelease
-Copy-Item android/build/outputs/apk/release/LocalFurtherCtrl-release.apk dist/0.9.0/LocalFurtherCtrl-0.9.0-android.apk
+Copy-Item android/build/outputs/apk/release/LocalFurtherCtrl-release.apk dist/0.9.1/LocalFurtherCtrl-0.9.1-android.apk
 pwsh -NoProfile -File .\scripts\Publish-Share.ps1
 ```
 
-最后一条命令只检查本地产物。获得发布授权后，配置 `FENNEC_TOKEN_FILE` 指向发布令牌文件，准备 Node.js 22 或更高版本和 Fennec Share 上传客户端（可用 `-Client` 指定 `upload.mjs`）。首次创建并公开项目时给发布脚本加 `-Publish -FirstRelease`，后续仅更新稳定版时加 `-Publish`。脚本检查权限与已有版本，等两端就绪后回读公开清单和完整包。发布中断时先核对项目和上传任务状态，避免重复提交。
+最后一条命令只检查本地产物。获得发布授权后，配置 `FENNEC_TOKEN_FILE` 指向发布令牌文件，准备 Node.js 22 或更高版本和配套的 `upload.mjs`、`check-update.mjs`（可用 `-Client` 指定前者，两者放在同一目录）。首次创建并公开项目时给发布脚本加 `-Publish -FirstRelease`，后续仅更新稳定版时加 `-Publish`。
 
-首次发布只有完整包。Windows 必须上传与 ZIP 内完全一致的已签名 EXE，安卓上传原签名 APK。后续由 Share 按平台生成 FAD1 补丁。相同版本号不能换包，已分发的基线请勿重新打包或重新签名。独立分支自行发行时需替换更新地址、项目标识和签名配置。
+脚本先检查站点能力、权限和两个平台的历史版本。对 `localfurtherctrl` 的 `windows/stable`、`android/stable` 分别执行 `update`，通过 `update-status` 等待 `ready`。同版本同内容的记录会复用，遇到冲突则停止。发布中断时先核对项目、上传任务和版本记录，避免重复提交。
+
+发布后脚本回读两个 `latest.json`，核对平台、渠道、版本、发布 ID、大小和 SHA-256，调用 `check-update.mjs` 核验清单与本地基线，再下载完整包比对哈希。镜像在线不代表新包已经同步。直连验收需另外核对镜像实际传输及客户端校验结果。
+
+首次发布只有完整包。Windows 必须上传与 ZIP 内完全一致的已签名 EXE，安卓上传原签名 APK。后续由 Share 按平台生成 FAD1 补丁，若差分收益不足，清单可能只提供完整包。相同版本号不能换包，已分发的基线请勿重新打包或重新签名。独立分支自行发行时需替换更新地址、项目标识和签名配置。
 
 ## 画面模式
 
@@ -220,4 +228,4 @@ Windows 切到安全桌面时，程序保持连接，暂停画面和远程键鼠
 
 ## 许可证
 
-项目代码采用 [MIT 许可证](LICENSE)，版权归 FennecMomo 所有。第三方组件保留各自的许可条款。SkiaSharp 的声明见 [THIRD-PARTY.txt](THIRD-PARTY.txt)，原生依赖的附加声明随便携包中的 `SkiaSharp-NOTICES.txt` 一并提供。
+项目代码采用 [MIT 许可证](LICENSE)，版权归 FennecMomo 所有。第三方组件保留各自的许可条款。SkiaSharp 的声明见 [THIRD-PARTY.txt](THIRD-PARTY.txt)，原生依赖的附加声明随便携包中的 `SkiaSharp-NOTICES.txt` 一并提供。Windows 包还包含 `WebView2-NOTICES.txt`。安卓 APK 内附 [WebRTC 许可证](android/src/main/assets/WebRTC-LICENSE.txt)。

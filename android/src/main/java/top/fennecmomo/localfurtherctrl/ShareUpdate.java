@@ -3,6 +3,7 @@ package top.fennecmomo.localfurtherctrl;
 import android.content.*;
 import android.content.pm.*;
 import org.json.*;
+import java.nio.charset.StandardCharsets;
 import java.io.*;
 import java.net.*;
 import java.security.*;
@@ -21,6 +22,7 @@ final class ShareUpdate {
     final String current;
     volatile boolean cancelled;
     private volatile HttpURLConnection connection;
+    private volatile Thread receiver;
 
     ShareUpdate(Context ctx,Progress progress) {
         context=ctx.getApplicationContext();
@@ -38,6 +40,8 @@ final class ShareUpdate {
 
     void cancel() {
         cancelled=true;
+        Thread t=receiver;
+        if (t!=null) t.interrupt();
         HttpURLConnection c=connection;
         if (c!=null) c.disconnect();
     }
@@ -55,10 +59,18 @@ final class ShareUpdate {
         c.setRequestProperty("Accept-Encoding","identity");
         return c;
     }
-    private JSONObject latest() throws IOException,JSONException {
-        HttpURLConnection c=connect(PREFIX+"android/stable/latest.json",4000);
+    private JSONObject json(String path,JSONObject body,int timeout) throws IOException,JSONException {
+        HttpURLConnection c=connect(path,timeout);
         try {
             c.setRequestProperty("Cache-Control","no-cache");
+            if (body!=null) {
+                byte[] bytes=body.toString().getBytes(StandardCharsets.UTF_8);
+                c.setRequestMethod("POST");
+                c.setRequestProperty("Content-Type","application/json");
+                c.setDoOutput(true);
+                c.setFixedLengthStreamingMode(bytes.length);
+                try (OutputStream out=c.getOutputStream()) { out.write(bytes); }
+            }
             int status=c.getResponseCode();
             if (status==404) return null;
             if (status!=200) throw new IOException();
@@ -102,7 +114,7 @@ final class ShareUpdate {
             pending=null;
         }
         JSONObject m;
-        try { m=latest(); }
+        try { m=json(PREFIX+"android/stable/latest.json",null,4000); }
         catch (IOException | JSONException e) { check(); return pending; }
         if (m==null) return pending;
         String v=version(m);
@@ -132,13 +144,84 @@ final class ShareUpdate {
     private boolean matches(File file,JSONObject item) throws IOException {
         return file.length()==item.optLong("size") && sha(file).equals(item.optString("sha256"));
     }
+    private boolean mirror(JSONObject item,String title,File target,long offset) throws IOException {
+        long size=item.optLong("size");
+        try {
+            JSONObject status=json("/api/relay/status",null,1800);
+            if (status==null || !status.optBoolean("online")) return false;
+            check();
+            receiver=Thread.currentThread();
+            try (SharePeer p=new SharePeer()) {
+                check();
+                String offer=p.offer(context);
+                check();
+                String[] parts=item.getString("url").split("/");
+                JSONObject request=new JSONObject().put("slug",PROJECT)
+                        .put("release",parts[parts.length-2]).put("part",parts[parts.length-1])
+                        .put("hash",item.getString("sha256")).put("offset",offset).put("offer",offer);
+                JSONObject reply=json("/api/relay/update",request,6800);
+                if (reply==null || !reply.optString("answer").startsWith("v=0")) return false;
+                check();
+                if (target.length()!=offset) return false;
+                try (OutputStream out=new FileOutputStream(target,true)) {
+                    p.answer(reply.getString("answer"));
+                    int timeout=5000,last=-1;
+                    while (true) {
+                        byte[] bytes=p.read(timeout);
+                        check();
+                        if (bytes==null) break;
+                        if (bytes.length==0 || offset+bytes.length>size) return false;
+                        out.write(bytes);
+                        offset+=bytes.length;
+                        timeout=15000;
+                        int percent=(int)(offset*100/size);
+                        if (percent!=last) progress.show(title,last=percent);
+                    }
+                }
+                if (offset!=size || !matches(target,item)) return false;
+                check();
+                p.verified();
+                return true;
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException();
+        } catch (IOException | JSONException | RuntimeException | LinkageError ex) {
+            check();
+            return false;
+        } finally { receiver=null; }
+    }
+
     private File download(JSONObject item,String title) throws IOException {
         File target=part(item);
         long size=item.optLong("size"), offset=target.length();
+        check();
         if (offset>=size) {
             if (matches(target,item)) return target;
+            if (!target.delete()) throw new IOException();
             offset=0;
         }
+        if (mirror(item,title,target,offset)) return target;
+        check();
+        offset=target.length();
+        if (offset>=size) {
+            if (matches(target,item)) return target;
+            if (!target.delete()) throw new IOException();
+            offset=0;
+        }
+        while (true) {
+            check();
+            boolean resumed=downloadHttps(item,title,target,offset);
+            check();
+            if (matches(target,item)) return target;
+            if (!target.delete() || !resumed) throw new IOException();
+            offset=0;
+        }
+    }
+
+    private boolean downloadHttps(JSONObject item,String title,File target,long offset) throws IOException {
+        long size=item.optLong("size");
+        boolean resumed=false;
         progress.show(title,(int)(offset*100/size));
         HttpURLConnection c=connect(item.optString("url"),20000);
         try {
@@ -147,7 +230,9 @@ final class ShareUpdate {
             if (status==200) offset=0;
             else if (status!=206 || !("bytes "+offset+"-"+(size-1)+"/"+size).equals(c.getHeaderField("Content-Range")))
                 throw new IOException();
-            try (InputStream in=c.getInputStream(); OutputStream out=new FileOutputStream(target,offset>0)) {
+            resumed=offset>0;
+            check();
+            try (InputStream in=c.getInputStream(); OutputStream out=new FileOutputStream(target,resumed)) {
                 byte[] data=new byte[65536];
                 int last=-1;
                 for (int n;(n=in.read(data))!=-1;) {
@@ -161,8 +246,7 @@ final class ShareUpdate {
             }
         } finally { c.disconnect(); connection=null; }
         if (target.length()<size) throw new EOFException();
-        if (!matches(target,item)) { target.delete(); throw new IOException(); }
-        return target;
+        return resumed;
     }
 
     private void apply(File patch,File result,long size) throws IOException {
@@ -195,6 +279,15 @@ final class ShareUpdate {
 
     File prepare(JSONObject m) throws Exception {
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException();
+        try (RandomAccessFile guard=new RandomAccessFile(new File(dir,"prepare.lock"),"rw");
+             java.nio.channels.FileLock lock=guard.getChannel().tryLock()) {
+            if (lock==null) throw new IOException("Update in progress");
+            return prepareLocked(m);
+        }
+    }
+
+    private File prepareLocked(JSONObject m) throws Exception {
+        check();
         JSONObject full=m.getJSONObject("full");
         if (!valid(full,"full")) throw new IOException();
         File file=part(full);

@@ -9,13 +9,16 @@ android {
     compileSdk 35
     // Keep dex blocks accessible to Share's fixed-block matcher; FAD1
     // compresses only the unmatched blocks during transfer.
-    packaging { dex { useLegacyPackaging = false } }
+    packaging {
+        dex { useLegacyPackaging = false }
+        jniLibs { useLegacyPackaging = true }
+    }
     defaultConfig {
         applicationId 'top.fennecmomo.localfurtherctrl'
         minSdk 26
         targetSdk 35
-        versionCode 900
-        versionName '0.9.0'
+        versionCode 901
+        versionName '0.9.1'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -32,4 +35,9 @@ android {
         }
         buildTypes.release.signingConfig = signingConfigs.localRelease
     }
+}
+
+dependencies {
+    // Data channels only. No software video codecs are needed by the updater.
+    implementation 'io.github.webrtc-sdk:android-prefixed-stripped:150.7871.10'
 }

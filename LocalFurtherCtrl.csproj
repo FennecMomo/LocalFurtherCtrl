@@ -9,7 +9,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PlatformTarget>x64</PlatformTarget>
-    <Version>0.9.0</Version>
+    <Version>0.9.1</Version>
     <Product>LocalFurtherCtrl</Product>
     <Description>局域网桌面直连</Description>
     <DefaultItemExcludes>$(DefaultItemExcludes);dist/**;.work/**;android/**</DefaultItemExcludes>
@@ -17,6 +17,8 @@
   <ItemGroup>
     <KnownILLinkPack Update="Microsoft.NET.ILLink.Tasks" ILLinkPackVersion="8.0.31" />
     <PackageReference Include="SkiaSharp" Version="3.119.0" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
+    <EmbeddedResource Include="SharePeer.js" LogicalName="share-peer.js" />
     <Content Include="obj/native/LfcCapture.dll" TargetPath="LfcCapture.dll" Condition="Exists('obj/native/LfcCapture.dll')"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="obj/native/LfcVideo.dll" TargetPath="LfcVideo.dll" Condition="Exists('obj/native/LfcVideo.dll')"
@@ -27,12 +29,18 @@
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="THIRD-PARTY.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+  <!-- The SDK also imports WPF bindings. This app only hosts WinForms. -->
+  <Target Name="RemoveWebViewWpf" BeforeTargets="ResolveAssemblyReferences">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Reference.Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
   <!-- Keep the stable framework and third-party bytes at the same offsets across
        releases. Share's FAD1 generator matches aligned 64 KiB blocks. -->
   <Target Name="KeepRuntimeBlocksStable" AfterTargets="PrepareForBundle">
     <ItemGroup>
       <_ApplicationParts Include="@(FilesToBundle)"
-        Condition="$([System.String]::Copy('%(FilesToBundle.RelativePath)').StartsWith('LocalFurtherCtrl.')) or $([System.String]::Copy('%(FilesToBundle.RelativePath)').StartsWith('Lfc'))" />
+        Condition="$([System.String]::Copy('%(FilesToBundle.RelativePath)').StartsWith('LocalFurtherCtrl.')) or $([System.String]::Copy('%(FilesToBundle.RelativePath)').StartsWith('Lfc')) or $([System.String]::Copy('%(FilesToBundle.RelativePath)').Contains('WebView2'))" />
       <FilesToBundle Remove="@(_ApplicationParts)" />
       <FilesToBundle Include="@(_ApplicationParts)" />
     </ItemGroup>

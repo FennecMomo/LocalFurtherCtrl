@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -28,7 +29,8 @@ internal sealed class ShareUpdate : IDisposable
         "LocalFurtherCtrl", "updates", "windows-stable");
     private readonly Action<string,int> _progress;
 
-    internal ShareUpdate(Action<string,int> progress) => _progress = progress;
+    private readonly Control _owner;
+    internal ShareUpdate(Control owner, Action<string,int> progress) => (_owner,_progress) = (owner,progress);
     public void Dispose() => _http.Dispose();
 
     private static Version Parse(string value)
@@ -105,16 +107,109 @@ internal sealed class ShareUpdate : IDisposable
     private static bool Matches(string path, Artifact item) =>
         File.Exists(path) && new FileInfo(path).Length == item.Size && Digest(path) == item.Sha256;
 
+    private async Task<JsonElement> Signal(string path, object? body, int milliseconds, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(milliseconds);
+        using var request = new HttpRequestMessage(body == null ? HttpMethod.Get : HttpMethod.Post, path);
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
+        if (body != null) request.Content = JsonContent.Create(body);
+        using var response = await _http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,deadline.Token);
+        response.EnsureSuccessStatusCode();
+        using var input = await response.Content.ReadAsStreamAsync(deadline.Token);
+        byte[] buffer = new byte[65537];
+        int n = await input.ReadAtLeastAsync(buffer,buffer.Length,false,deadline.Token);
+        if (n == buffer.Length) throw new InvalidDataException();
+        return JsonSerializer.Deserialize<JsonElement>(buffer.AsSpan(0,n));
+    }
+
+    private async Task<bool> TryMirror(Artifact item, string path, string title, long offset, CancellationToken ct)
+    {
+        try
+        {
+            var status = await Signal("/api/relay/status",null,1800,ct);
+            if (status.GetProperty("online").ValueKind != JsonValueKind.True) return false;
+            using var peer = new SharePeer(_owner);
+            // A previous WebView2 process can take ~5 s to release the profile.
+            // The separate first-data deadline starts after setting the answer.
+            string first = await peer.Read(9000,ct);
+            if (!first.StartsWith("Ov=0",StringComparison.Ordinal)) return false;
+            var segments = item.Url.Split('/');
+            var reply = await Signal("/api/relay/update",new {
+                slug = Project, release = segments[^2], part = segments[^1],
+                hash = item.Sha256, offset, offer = first[1..]
+            },6800,ct);
+            string? answer = reply.GetProperty("answer").GetString();
+            if (answer?.StartsWith("v=0",StringComparison.Ordinal) != true) return false;
+
+            // Only this worker may append. Late browser messages cannot touch the file.
+            using (var file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.None))
+            {
+                if (file.Length != offset) return false;
+                peer.Send(answer);
+                int timeout = 5000, last = -1;
+                while (true)
+                {
+                    string message = await peer.Read(timeout,ct);
+                    ct.ThrowIfCancellationRequested();
+                    if (message == "end") break;
+                    if (!message.StartsWith('B')) return false;
+                    byte[] bytes = Convert.FromBase64String(message[1..]);
+                    if (bytes.Length == 0 || offset + bytes.Length > item.Size) return false;
+                    await file.WriteAsync(bytes,ct);
+                    offset += bytes.Length;
+                    timeout = 15000;
+                    int percent = (int)(offset*100/item.Size);
+                    if (percent != last) _progress(title,last=percent);
+                }
+            }
+            if (offset != item.Size || !Matches(path,item)) return false;
+            ct.ThrowIfCancellationRequested();
+            peer.Send("verified");
+            if (await peer.Read(1000,ct) == "ack") await Task.Delay(150,ct);
+            return true;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            // The mirror is optional, including on machines without WebView2.
+            return false;
+        }
+    }
+
     private async Task<string> Download(Artifact item, string title, CancellationToken ct)
     {
         string path = Path.Combine(_cache, item.Sha256 + ".part");
         long offset = File.Exists(path) ? new FileInfo(path).Length : 0;
+        ct.ThrowIfCancellationRequested();
         if (offset >= item.Size)
         {
             if (Matches(path,item)) return path;
             File.Delete(path);
             offset = 0;
         }
+        if (await TryMirror(item,path,title,offset,ct)) return path;
+        ct.ThrowIfCancellationRequested();
+        offset = File.Exists(path) ? new FileInfo(path).Length : 0;
+        if (offset >= item.Size)
+        {
+            if (Matches(path,item)) return path;
+            File.Delete(path);
+            offset = 0;
+        }
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            bool resumed = await DownloadHttps(item,path,title,offset,ct);
+            ct.ThrowIfCancellationRequested();
+            if (Matches(path,item)) return path;
+            File.Delete(path);
+            if (!resumed) throw new InvalidDataException("下载文件校验失败。");
+            offset = 0; // One clean HTTPS attempt after a corrupt prefix.
+        }
+    }
+
+    private async Task<bool> DownloadHttps(Artifact item, string path, string title, long offset, CancellationToken ct)
+    {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(25));
         using var request = new HttpRequestMessage(HttpMethod.Get, item.Url);
@@ -124,6 +219,7 @@ internal sealed class ShareUpdate : IDisposable
         else if (response.StatusCode != HttpStatusCode.PartialContent ||
             response.Content.Headers.ContentRange?.ToString() != $"bytes {offset}-{item.Size-1}/{item.Size}")
             throw new HttpRequestException($"下载失败，服务器返回 {(int)response.StatusCode}。");
+        bool resumed = offset > 0;
         using (var source = await response.Content.ReadAsStreamAsync(deadline.Token))
         using (var file = new FileStream(path, offset == 0 ? FileMode.Create : FileMode.Append, FileAccess.Write, FileShare.None))
         {
@@ -142,12 +238,7 @@ internal sealed class ShareUpdate : IDisposable
             }
         }
         if (offset != item.Size) throw new IOException("下载中断，下次将从断点继续。");
-        if (!Matches(path,item))
-        {
-            File.Delete(path);
-            throw new InvalidDataException("下载文件校验失败。");
-        }
-        return path;
+        return resumed;
     }
 
     internal static void ApplyDelta(string original, string patch, string result, long size, CancellationToken ct)
@@ -189,6 +280,10 @@ internal sealed class ShareUpdate : IDisposable
 
     internal async Task<string> Prepare(Manifest m, string exe, CancellationToken ct)
     {
+        // Different instances of the portable app share this download directory.
+        Directory.CreateDirectory(_cache);
+        using var guard = new FileStream(Path.Combine(_cache,"prepare.lock"),FileMode.OpenOrCreate,
+            FileAccess.Write,FileShare.None,1,FileOptions.DeleteOnClose);
         if (!Valid(m.Full,"full")) throw new InvalidDataException("安装包信息无效。请重新检查更新。");
         string package = Path.Combine(_cache,m.Full.Sha256+".part");
         if (Matches(package,m.Full)) return package;

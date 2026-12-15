@@ -55,7 +55,7 @@ internal sealed class StartupUpdate : Form
         {
             if (_busy && !_installing && !ct.IsCancellationRequested) Status(p.Text,p.Percent);
         });
-        using var service = new ShareUpdate((text,n) =>
+        using var service = new ShareUpdate(this,(text,n) =>
             ((IProgress<(string,int)>)progress).Report((text,n)));
         try
         {
